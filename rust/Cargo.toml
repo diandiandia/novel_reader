@@ -1,0 +1,35 @@
+[package]
+name = "novel_reader_core"
+version = "1.0.0"
+edition = "2021"
+description = "Cross-platform local multi-role TTS (Kokoro v1.1 + Desktop Qwen3-TTS 0.6B CustomVoice), DSP, and role attribution engine"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["sherpa-kokoro"]
+# 四端启用：直调 sherpa-onnx C API（sherpa-rs-sys）执行 Kokoro multi-lang v1.1 本地推理，
+# 规避 sherpa-rs 0.6.8 中 rule_fsts CString 悬垂指针 Bug，安全启用中文 FST 正则化。
+sherpa-kokoro = ["dep:sherpa-rs-sys"]
+# 桌面端（Windows / macOS）启用：纯 Rust Candle 推理运行官方 Qwen3-TTS-12Hz-0.6B-CustomVoice
+# Apple Silicon macOS 自动启用 Metal + Accelerate GPU 加速
+desktop-qwen3 = ["dep:qwen3-tts"]
+
+[dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+regex = "1.11"
+once_cell = "1.20"
+parking_lot = "0.12"
+flutter_rust_bridge = "=2.7.0"
+sherpa-rs-sys = { version = "=0.6.8", optional = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", default-features = false, features = ["metal", "accelerate"], optional = true }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", default-features = false, features = ["cpu"], optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

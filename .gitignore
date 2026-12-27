@@ -1,0 +1,21 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+
+# Rust
+rust/target/
+
+# macOS
+.DS_Store
+
+# Local runtime data & downloaded AI weights
+*.db
+*.onnx
+*.tar.bz2
+models/
+books_cache/
+book_assets/
