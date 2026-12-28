@@ -124,6 +124,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   int _bookSearchNonce = 0;
   Timer? _searchDebounceTimer;
   List<_BookSearchResult> _bookSearchResults = const [];
+  int _bookSearchTotal = 0;
 
   // 沉浸式状态栏信息（时间与电量）
   final Battery _battery = Battery();
@@ -1411,6 +1412,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
       _searchQuery = '';
       _searchMatches = const [];
       _bookSearchResults = const [];
+      _bookSearchTotal = 0;
       _isSearchingBook = false;
       _activeSearchMatchIdx = 0;
     });
@@ -1491,6 +1493,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
         _searchQuery = '';
         _searchMatches = const [];
         _bookSearchResults = const [];
+        _bookSearchTotal = 0;
         _isSearchingBook = false;
         _activeSearchMatchIdx = 0;
       });
@@ -1522,7 +1525,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
       _isSearchingBook = true;
       _bookSearchResults = const [];
     });
-    const maxResults = 80;
+    const maxResults = 500;
     try {
       final chapters =
           await AppDatabase.instance.listChaptersForSearch(widget.book.id);
@@ -1548,6 +1551,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           int matchStartInSnippet,
           int matchLength,
         })>[];
+        int totalMatches = 0;
         RandomAccessFile? raf;
         final canReadFile =
             filePath.isNotEmpty && !filePath.startsWith('builtin://');
@@ -1575,20 +1579,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
             if (titleHit < 0 && !bodyContains) continue;
 
             if (titleHit >= 0) {
-              final winStart = (titleHit - 16).clamp(0, ch.title.length);
-              final winEnd =
-                  (titleHit + q.length + 28).clamp(0, ch.title.length);
-              final prefix = winStart > 0 ? '…' : '';
-              final suffix = winEnd < ch.title.length ? '…' : '';
-              out.add((
-                chapterIdx: ch.chapterIdx,
-                chapterTitle: ch.title,
-                paragraphIdx: 0,
-                snippet: '$prefix${ch.title.substring(winStart, winEnd)}$suffix',
-                matchStartInSnippet: prefix.length + (titleHit - winStart),
-                matchLength: q.length,
-              ));
-              if (out.length >= maxResults) break;
+              totalMatches++;
+              if (out.length < maxResults) {
+                final winStart = (titleHit - 16).clamp(0, ch.title.length);
+                final winEnd =
+                    (titleHit + q.length + 28).clamp(0, ch.title.length);
+                final prefix = winStart > 0 ? '…' : '';
+                final suffix = winEnd < ch.title.length ? '…' : '';
+                out.add((
+                  chapterIdx: ch.chapterIdx,
+                  chapterTitle: ch.title,
+                  paragraphIdx: 0,
+                  snippet:
+                      '$prefix${ch.title.substring(winStart, winEnd)}$suffix',
+                  matchStartInSnippet: prefix.length + (titleHit - winStart),
+                  matchLength: q.length,
+                ));
+              }
             }
             if (!bodyContains) continue;
 
@@ -1605,36 +1612,39 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                   line.startsWith(ChapterRecord.imageMarkerPrefix) &&
                       line.endsWith(ChapterRecord.imageMarkerSuffix);
               if (!isImg) {
-                final idx = line.indexOf(q);
-                if (idx >= 0) {
-                  final winStart = (idx - 16).clamp(0, line.length);
-                  final winEnd = (idx + q.length + 28).clamp(0, line.length);
-                  final prefix = winStart > 0 ? '…' : '';
-                  final suffix = winEnd < line.length ? '…' : '';
-                  out.add((
-                    chapterIdx: ch.chapterIdx,
-                    chapterTitle: ch.title,
-                    paragraphIdx: paraIdx,
-                    snippet: '$prefix${line.substring(winStart, winEnd)}$suffix',
-                    matchStartInSnippet: prefix.length + (idx - winStart),
-                    matchLength: q.length,
-                  ));
-                  if (out.length >= maxResults) break;
+                int idx = line.indexOf(q);
+                while (idx >= 0) {
+                  totalMatches++;
+                  if (out.length < maxResults) {
+                    final winStart = (idx - 16).clamp(0, line.length);
+                    final winEnd = (idx + q.length + 28).clamp(0, line.length);
+                    final prefix = winStart > 0 ? '…' : '';
+                    final suffix = winEnd < line.length ? '…' : '';
+                    out.add((
+                      chapterIdx: ch.chapterIdx,
+                      chapterTitle: ch.title,
+                      paragraphIdx: paraIdx,
+                      snippet:
+                          '$prefix${line.substring(winStart, winEnd)}$suffix',
+                      matchStartInSnippet: prefix.length + (idx - winStart),
+                      matchLength: q.length,
+                    ));
+                  }
+                  idx = line.indexOf(q, idx + q.length);
                 }
               }
               paraIdx++;
               if (nl >= textLen) break;
             }
-            if (out.length >= maxResults) break;
           }
         } finally {
           raf?.closeSync();
         }
-        return out;
+        return (results: out, total: totalMatches);
       });
       if (nonce != _bookSearchNonce || !mounted) return;
       final results = [
-        for (final h in hits)
+        for (final h in hits.results)
           _BookSearchResult(
             chapterIdx: h.chapterIdx,
             chapterTitle: h.chapterTitle,
@@ -1645,11 +1655,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           ),
       ];
       setState(() {
+        _bookSearchTotal = hits.total;
         _bookSearchResults = results;
         _isSearchingBook = false;
       });
-    } catch (_) {
+    } catch (e, st) {
       if (nonce != _bookSearchNonce || !mounted) return;
+      debugPrint('[bookSearch] 全书搜索失败: $e\n$st');
       setState(() => _isSearchingBook = false);
     }
   }
@@ -2138,7 +2150,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   Widget _buildFloatingSearchBar(ReaderPalette palette) {
     final isBookScope = _searchScope == _SearchScope.book;
     final total =
-        isBookScope ? _bookSearchResults.length : _searchMatches.length;
+        isBookScope ? _bookSearchTotal : _searchMatches.length;
     final label = _searchQuery.isEmpty
         ? ''
         : (isBookScope

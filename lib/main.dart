@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
@@ -24,6 +25,13 @@ Future<void> _initRustBridge() async {
       if (File(bundledDylib).existsSync()) {
         extLib = ExternalLibrary.open(bundledDylib);
       }
+    } else if (Platform.isWindows) {
+      // Windows 打包产物从可执行文件同目录加载 Rust 动态库
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final bundledDll = p.join(exeDir, 'novel_reader_core.dll');
+      if (File(bundledDll).existsSync()) {
+        extLib = ExternalLibrary.open(bundledDll);
+      }
     } else if (Platform.isIOS) {
       // iOS 使用静态链接（libnovel_reader_core.a）进 Runner 主可执行文件
       extLib = ExternalLibrary.process(iKnowHowToUseIt: true);
@@ -38,6 +46,9 @@ Future<void> _initRustBridge() async {
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Windows/Linux 端 just_audio 使用 media_kit（libmpv）后端；Android/iOS/macOS 保持原生后端
+  JustAudioMediaKit.ensureInitialized();
 
   // Windows 与 macOS 桌面端初始化 SQLite FFI
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {

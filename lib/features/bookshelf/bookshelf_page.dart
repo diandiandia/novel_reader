@@ -108,6 +108,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
   }
 
   Future<void> _loadBooks() async {
+    if (!mounted) return;
     setState(() => _loading = true);
     var books = await AppDatabase.instance.listBooks();
     if (books.isEmpty) {
