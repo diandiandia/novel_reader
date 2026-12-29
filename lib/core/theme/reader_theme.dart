@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../platform/screen_awake.dart';
+import 'reader_fonts.dart';
 
 enum ReaderThemeMode { day, sepia, sage, night }
 
@@ -109,6 +110,8 @@ class ReaderSettings {
   final bool dualColumnOnWide;
   final PageTransitionStyle pageTransition;
   final ScreenKeepAwakeMode keepAwakeMode;
+  final String fontId;
+  final int fontRevision;
 
   const ReaderSettings({
     this.theme = ReaderThemeMode.sepia,
@@ -120,6 +123,8 @@ class ReaderSettings {
     this.dualColumnOnWide = true,
     this.pageTransition = PageTransitionStyle.fade,
     this.keepAwakeMode = ScreenKeepAwakeMode.min5,
+    this.fontId = ReaderFonts.systemFontId,
+    this.fontRevision = 0,
   });
 
   ReaderSettings copyWith({
@@ -132,6 +137,8 @@ class ReaderSettings {
     bool? dualColumnOnWide,
     PageTransitionStyle? pageTransition,
     ScreenKeepAwakeMode? keepAwakeMode,
+    String? fontId,
+    int? fontRevision,
   }) {
     return ReaderSettings(
       theme: theme ?? this.theme,
@@ -143,6 +150,8 @@ class ReaderSettings {
       dualColumnOnWide: dualColumnOnWide ?? this.dualColumnOnWide,
       pageTransition: pageTransition ?? this.pageTransition,
       keepAwakeMode: keepAwakeMode ?? this.keepAwakeMode,
+      fontId: fontId ?? this.fontId,
+      fontRevision: fontRevision ?? this.fontRevision,
     );
   }
 }
@@ -153,51 +162,62 @@ class ReaderSettingsNotifier extends StateNotifier<ReaderSettings> {
   }
 
   Future<void> _load() async {
-    final prefs = await SharedPreferences.getInstance();
-    final themeIdx = prefs.getInt('reader_theme') ?? ReaderThemeMode.sepia.index;
-    final loadedTheme =
-        ReaderThemeMode.values[themeIdx.clamp(0, ReaderThemeMode.values.length - 1)];
-    final lastLightIdx =
-        prefs.getInt('reader_last_light_theme') ?? ReaderThemeMode.sepia.index;
-    var loadedLastLight = ReaderThemeMode
-        .values[lastLightIdx.clamp(0, ReaderThemeMode.values.length - 1)];
-    if (loadedLastLight == ReaderThemeMode.night) {
-      loadedLastLight = ReaderThemeMode.sepia;
-    }
-    final transitionIdx =
-        prefs.getInt('reader_page_transition') ?? PageTransitionStyle.fade.index;
-    final loadedTransition = PageTransitionStyle
-        .values[transitionIdx.clamp(0, PageTransitionStyle.values.length - 1)];
-    final keepAwakeIdx =
-        prefs.getInt('reader_keep_awake_mode') ?? ScreenKeepAwakeMode.min5.index;
-    final loadedKeepAwake = ScreenKeepAwakeMode
-        .values[keepAwakeIdx.clamp(0, ScreenKeepAwakeMode.values.length - 1)];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      final themeIdx = prefs.getInt('reader_theme') ?? ReaderThemeMode.sepia.index;
+      final loadedTheme =
+          ReaderThemeMode.values[themeIdx.clamp(0, ReaderThemeMode.values.length - 1)];
+      final lastLightIdx =
+          prefs.getInt('reader_last_light_theme') ?? ReaderThemeMode.sepia.index;
+      var loadedLastLight = ReaderThemeMode
+          .values[lastLightIdx.clamp(0, ReaderThemeMode.values.length - 1)];
+      if (loadedLastLight == ReaderThemeMode.night) {
+        loadedLastLight = ReaderThemeMode.sepia;
+      }
+      final transitionIdx =
+          prefs.getInt('reader_page_transition') ?? PageTransitionStyle.fade.index;
+      final loadedTransition = PageTransitionStyle
+          .values[transitionIdx.clamp(0, PageTransitionStyle.values.length - 1)];
+      final keepAwakeIdx =
+          prefs.getInt('reader_keep_awake_mode') ?? ScreenKeepAwakeMode.min5.index;
+      final loadedKeepAwake = ScreenKeepAwakeMode
+          .values[keepAwakeIdx.clamp(0, ScreenKeepAwakeMode.values.length - 1)];
 
-    state = ReaderSettings(
-      theme: loadedTheme,
-      lastLightTheme:
-          loadedTheme != ReaderThemeMode.night ? loadedTheme : loadedLastLight,
-      fontSize: prefs.getDouble('reader_font_size') ?? 18.0,
-      lineHeight: prefs.getDouble('reader_line_height') ?? 1.8,
-      paragraphSpacing: prefs.getDouble('reader_para_spacing') ?? 14.0,
-      firstLineIndent: prefs.getBool('reader_indent') ?? true,
-      dualColumnOnWide: prefs.getBool('reader_dual_column') ?? true,
-      pageTransition: loadedTransition,
-      keepAwakeMode: loadedKeepAwake,
-    );
+      state = ReaderSettings(
+        theme: loadedTheme,
+        lastLightTheme:
+            loadedTheme != ReaderThemeMode.night ? loadedTheme : loadedLastLight,
+        fontSize: prefs.getDouble('reader_font_size') ?? 18.0,
+        lineHeight: prefs.getDouble('reader_line_height') ?? 1.8,
+        paragraphSpacing: prefs.getDouble('reader_para_spacing') ?? 14.0,
+        firstLineIndent: prefs.getBool('reader_indent') ?? true,
+        dualColumnOnWide: prefs.getBool('reader_dual_column') ?? true,
+        pageTransition: loadedTransition,
+        keepAwakeMode: loadedKeepAwake,
+        fontId: prefs.getString('reader_font_id') ?? ReaderFonts.systemFontId,
+      );
+    } catch (_) {
+      // 无 SharedPreferences 插件的测试环境保持默认设置
+    }
   }
 
   Future<void> _save() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('reader_theme', state.theme.index);
-    await prefs.setInt('reader_last_light_theme', state.lastLightTheme.index);
-    await prefs.setDouble('reader_font_size', state.fontSize);
-    await prefs.setDouble('reader_line_height', state.lineHeight);
-    await prefs.setDouble('reader_para_spacing', state.paragraphSpacing);
-    await prefs.setBool('reader_indent', state.firstLineIndent);
-    await prefs.setBool('reader_dual_column', state.dualColumnOnWide);
-    await prefs.setInt('reader_page_transition', state.pageTransition.index);
-    await prefs.setInt('reader_keep_awake_mode', state.keepAwakeMode.index);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt('reader_theme', state.theme.index);
+      await prefs.setInt('reader_last_light_theme', state.lastLightTheme.index);
+      await prefs.setDouble('reader_font_size', state.fontSize);
+      await prefs.setDouble('reader_line_height', state.lineHeight);
+      await prefs.setDouble('reader_para_spacing', state.paragraphSpacing);
+      await prefs.setBool('reader_indent', state.firstLineIndent);
+      await prefs.setBool('reader_dual_column', state.dualColumnOnWide);
+      await prefs.setInt('reader_page_transition', state.pageTransition.index);
+      await prefs.setInt('reader_keep_awake_mode', state.keepAwakeMode.index);
+      await prefs.setString('reader_font_id', state.fontId);
+    } catch (_) {
+      // 忽略无 prefs 插件环境的持久化异常
+    }
   }
 
   void setTheme(ReaderThemeMode mode) {
@@ -244,6 +264,15 @@ class ReaderSettingsNotifier extends StateNotifier<ReaderSettings> {
   void setKeepAwakeMode(ScreenKeepAwakeMode mode) {
     state = state.copyWith(keepAwakeMode: mode);
     _save();
+  }
+
+  void setFontId(String fontId) {
+    state = state.copyWith(fontId: fontId);
+    _save();
+  }
+
+  void bumpFontRevision() {
+    state = state.copyWith(fontRevision: state.fontRevision + 1);
   }
 }
 

@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/i18n/app_locale.dart';
 import '../../core/theme/reader_theme.dart';
 import '../tts_player/tts_controller.dart';
 import 'model_manager_service.dart';
@@ -13,19 +14,23 @@ class ModelManagerPage extends ConsumerWidget {
     BuildContext context,
     ModelManagerNotifier notifier,
     ModelPackageSpec spec,
+    AppStrings s,
   ) async {
     final colorScheme = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除本地模型'),
+        title: Text(s.t('删除本地模型', 'Delete Local Model')),
         content: Text(
-          '确定删除「${spec.displayName}」吗？\n删除后将释放约 ${spec.approxSizeMb} MB 存储空间，后续如需使用需重新下载。',
+          s.t(
+            '确定删除「${spec.displayName}」吗？\n删除后将释放约 ${spec.approxSizeMb} MB 存储空间，后续如需使用需重新下载。',
+            'Delete "${spec.displayName}"?\nThis frees about ${spec.approxSizeMb} MB of storage. You will need to download it again to use it.',
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+            child: Text(s.t('取消', 'Cancel')),
           ),
           FilledButton(
             style: FilledButton.styleFrom(
@@ -33,7 +38,7 @@ class ModelManagerPage extends ConsumerWidget {
               foregroundColor: colorScheme.onError,
             ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
+            child: Text(s.t('删除', 'Delete')),
           ),
         ],
       ),
@@ -51,6 +56,7 @@ class ModelManagerPage extends ConsumerWidget {
     final ttsState = ref.watch(ttsControllerProvider);
     final ttsNotifier = ref.read(ttsControllerProvider.notifier);
     final palette = ref.watch(readerSettingsProvider).theme.palette;
+    final s = ref.watch(appStringsProvider);
 
     return Scaffold(
       backgroundColor: palette.background,
@@ -60,7 +66,7 @@ class ModelManagerPage extends ConsumerWidget {
             ? Padding(
                 padding: const EdgeInsets.only(left: 68),
                 child: IconButton(
-                  tooltip: '返回',
+                  tooltip: s.t('返回', 'Back'),
                   icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
                   onPressed: () => Navigator.of(context).maybePop(),
                 ),
@@ -71,7 +77,7 @@ class ModelManagerPage extends ConsumerWidget {
         titleSpacing: (Platform.isMacOS && !Navigator.of(context).canPop())
             ? 76
             : null,
-        title: const Text('本地语音模型中心'),
+        title: Text(s.t('本地语音模型中心', 'Local Speech Models')),
       ),
       body: ListView(
         padding: const EdgeInsets.all(20),
@@ -99,7 +105,7 @@ class ModelManagerPage extends ConsumerWidget {
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      '模型下载源',
+                      s.t('模型下载源', 'Download Source'),
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
@@ -109,19 +115,19 @@ class ModelManagerPage extends ConsumerWidget {
                   ],
                 ),
                 SegmentedButton<ModelDownloadMirror>(
-                  segments: const [
+                  segments: [
                     ButtonSegment(
                       value: ModelDownloadMirror.cnMirror,
-                      label: Text('国内镜像'),
+                      label: Text(s.t('国内镜像', 'CN Mirror')),
                     ),
                     ButtonSegment(
                       value: ModelDownloadMirror.official,
-                      label: Text('官方源'),
+                      label: Text(s.t('官方源', 'Official')),
                     ),
                   ],
                   selected: {ref.watch(modelMirrorProvider)},
-                  onSelectionChanged: (s) =>
-                      ref.read(modelMirrorProvider.notifier).state = s.first,
+                  onSelectionChanged: (sel) =>
+                      ref.read(modelMirrorProvider.notifier).state = sel.first,
                 ),
               ],
             ),
@@ -137,6 +143,7 @@ class ModelManagerPage extends ConsumerWidget {
               ttsState: ttsState,
               ttsNotifier: ttsNotifier,
               palette: palette,
+              s: s,
             ),
           ],
         ],
@@ -152,6 +159,7 @@ class ModelManagerPage extends ConsumerWidget {
     required TtsPlaybackState ttsState,
     required TtsController ttsNotifier,
     required ReaderPalette palette,
+    required AppStrings s,
   }) {
     final spec = item.spec;
     return Container(
@@ -187,7 +195,7 @@ class ModelManagerPage extends ConsumerWidget {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    '推荐',
+                    s.t('推荐', 'Recommended'),
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -205,7 +213,7 @@ class ModelManagerPage extends ConsumerWidget {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    '开发中',
+                    s.t('开发中', 'Coming Soon'),
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -223,7 +231,10 @@ class ModelManagerPage extends ConsumerWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            '版本：${spec.version} · 约 ${spec.approxSizeMb} MB',
+            s.t(
+              '版本：${spec.version} · 约 ${spec.approxSizeMb} MB',
+              'Version: ${spec.version} · ~${spec.approxSizeMb} MB',
+            ),
             style: TextStyle(fontSize: 12, color: palette.secondaryText),
           ),
           if (item.status == ModelInstallStatus.downloading ||
@@ -237,15 +248,18 @@ class ModelManagerPage extends ConsumerWidget {
             const SizedBox(height: 6),
             Text(
               item.status == ModelInstallStatus.extracting
-                  ? '正在校验并解压模型权重...'
-                  : '下载中 ${(item.progress * 100).toStringAsFixed(1)}%（支持断点续传）',
+                  ? s.t('正在校验并解压模型权重...', 'Verifying and extracting weights...')
+                  : s.t(
+                      '下载中 ${(item.progress * 100).toStringAsFixed(1)}%（支持断点续传）',
+                      'Downloading ${(item.progress * 100).toStringAsFixed(1)}% (resumable)',
+                    ),
               style: TextStyle(fontSize: 12, color: palette.secondaryText),
             ),
           ],
           if (item.errorMessage != null) ...[
             const SizedBox(height: 8),
             Text(
-              '下载失败：${item.errorMessage}',
+              s.t('下载失败：${item.errorMessage}', 'Download failed: ${item.errorMessage}'),
               style: const TextStyle(fontSize: 12, color: Colors.redAccent),
             ),
           ],
@@ -255,7 +269,7 @@ class ModelManagerPage extends ConsumerWidget {
               alignment: Alignment.centerRight,
               child: TextButton(
                 onPressed: () => notifier.cancelDownload(spec.id),
-                child: const Text('取消'),
+                child: Text(s.t('取消', 'Cancel')),
               ),
             )
           else if (item.status == ModelInstallStatus.installed)
@@ -292,7 +306,9 @@ class ModelManagerPage extends ConsumerWidget {
                               ),
                               const SizedBox(width: 6),
                               Text(
-                                isActive ? '当前使用' : '已安装',
+                                isActive
+                                    ? s.t('当前使用', 'Active')
+                                    : s.t('已安装', 'Installed'),
                                 style: TextStyle(
                                   color: isActive
                                       ? palette.accent
@@ -318,13 +334,17 @@ class ModelManagerPage extends ConsumerWidget {
                                 if (btnCtx.mounted && ok) {
                                   ScaffoldMessenger.of(btnCtx).showSnackBar(
                                     SnackBar(
-                                      content:
-                                          Text('已设为当前默认引擎：${spec.displayName}'),
+                                      content: Text(
+                                        s.t(
+                                          '已设为当前默认引擎：${spec.displayName}',
+                                          'Set as active engine: ${spec.displayName}',
+                                        ),
+                                      ),
                                     ),
                                   );
                                 }
                               },
-                              child: const Text('设为当前使用'),
+                              child: Text(s.t('设为当前使用', 'Set Active')),
                             ),
                         ],
                       ),
@@ -333,9 +353,9 @@ class ModelManagerPage extends ConsumerWidget {
                           foregroundColor: Theme.of(context).colorScheme.error,
                         ),
                         onPressed: () =>
-                            _confirmDeleteModel(context, notifier, spec),
+                            _confirmDeleteModel(context, notifier, spec, s),
                         icon: const Icon(Icons.delete_outline, size: 18),
-                        label: const Text('删除释放空间'),
+                        label: Text(s.t('删除释放空间', 'Delete')),
                       ),
                     ],
                   ),
@@ -349,7 +369,7 @@ class ModelManagerPage extends ConsumerWidget {
                 Icon(Icons.hourglass_empty_rounded,
                     size: 18, color: palette.secondaryText),
                 const SizedBox(width: 6),
-                Text('暂未开放下载',
+                Text(s.t('暂未开放下载', 'Unavailable'),
                     style:
                         TextStyle(color: palette.secondaryText, fontSize: 13)),
               ],
@@ -366,7 +386,9 @@ class ModelManagerPage extends ConsumerWidget {
                   size: 18,
                 ),
                 label: Text(
-                  item.status == ModelInstallStatus.error ? '重试下载' : '按需下载',
+                  item.status == ModelInstallStatus.error
+                      ? s.t('重试下载', 'Retry')
+                      : s.t('按需下载', 'Download'),
                 ),
               ),
             ),

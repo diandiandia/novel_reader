@@ -54,6 +54,7 @@ void main() {
     expect(findVoiceById('zf_001').sid, 3);
     expect(findVoiceById('zm_009').sid, 58);
     expect(findVoiceById('zm_100').sid, 102);
-    expect(kKokoroVoices.where((v) => v.recommended).length, 9);
+    expect(kKokoroVoices.where((v) => v.recommended).length, 21);
+    expect(kKokoroVoices.where((v) => v.englishRecommended).length, 10);
   });
 }

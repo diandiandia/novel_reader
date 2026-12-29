@@ -2,12 +2,14 @@ include: package:flutter_lints/flutter.yaml
 
 analyzer:
   exclude:
+    - third_party/**
     - lib/src/rust/**
     - build/**
     - macos/**
     - rust/target/**
     - android/**
     - ios/**
+    - windows/**
 
 linter:
   rules:

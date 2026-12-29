@@ -45,7 +45,7 @@ flutter analyze && flutter test
   ```
   > 关键校验：`nm -gU Runner.app/Runner | grep -E '_frb_get_rust_content_hash|_SherpaOnnxCreateOfflineTts'` 必须非空。
 
-### macOS（Kokoro 1.1 FP32 + Qwen3-TTS 0.6B CustomVoice 双引擎）
+### macOS（Kokoro 1.1 FP32 + vendored Qwen3-TTS 0.6B CustomVoice 双引擎）
 - 必须先编好带双特性的 Release dylib，再运行 `flutter build macos`（`scripts/build_macos_rust.sh` 在 Xcode 阶段拷贝并签名 3 个 dylib）：
   ```bash
   mkdir -p rust/target/release/deps
@@ -54,8 +54,16 @@ flutter analyze && flutter test
   ```
   > 勿在 `macos/Runner/Release.entitlements` 添加 `com.apple.security.network.server`。
 
-### Windows（Kokoro 1.1 FP32 + Qwen3-TTS 0.6B CustomVoice）
-- 暂未在本机实测构建；编译时启用 `sherpa-kokoro,desktop-qwen3` 并将动态库拷贝至可执行文件同目录。
+### Windows（Kokoro 1.1 FP32 + vendored Qwen3-TTS 0.6B CustomVoice）
+- 构建前先编译双特性 Rust Release DLL，确保体积 `>= 1MB`（`windows/CMakeLists.txt` 会强制校验防止打包 0 字节残缺 DLL）：
+  ```powershell
+  cd rust
+  cargo build --release --features "sherpa-kokoro,desktop-qwen3"
+  cd ..
+  flutter build windows --release
+  ```
+- 音频后端使用本地补丁版 `third_party/just_audio_media_kit`（`libmpv`），已忽略 `completed=false` 避免清空进度。
+- 如需离线编译 vendored `rust/third_party/qwen3-tts`，使用主 crate 的 `Cargo.lock` 并附加 `--offline`。
 
 ## 3. 各端必备系统配置
 
@@ -71,13 +79,16 @@ flutter analyze && flutter test
 - **macOS (`macos/Runner/`)**：
   - `MainFlutterWindow.swift`：已注册 `SystemDictionaryPlugin`、`ThermalStatePlugin`、`KeepScreenOnPlugin`（IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep`）。
   - `*.entitlements`：已开启 `com.apple.security.network.client` 与 `com.apple.security.files.user-selected.read-only`。
+- **Windows (`windows/runner/`)**：
+  - `windows/CMakeLists.txt` 内置 `novel_reader_core.dll >= 1,000,000 bytes` 守卫并自动拷贝随包推理 DLL 到输出目录。
+  - `assets/voice_previews/` 已将 6 份旧版损坏 Qwen3 `.m4a` 替换为干净 `.wav`。
 
 ## 4. 关键验收测试项
 
 1. **大文件与编码**：导入 20MB GBK/UTF-8 TXT 与带插图 EPUB，确认章节秒开、无乱码、插图正常分页并可点击缩放。
-2. **无缝播放、倍速与音质**：开启 Kokoro 1.1 FP32 连续听书，确认句间无缝衔接、无 `！`/`:` 英文怪声、轻声字不吞字、切换 `0.7x–2.0x` 倍速即时生效且零重合成。
-3. **纯旁白与多角色切换**：无自定义角色时全文统一单音色；有自定义角色时仅按配置替换；打开「角色配置」自动暂停、关闭自动续播。
-4. **桌面端双引擎切换**：在 macOS 下载 `Qwen3-TTS 0.6B CustomVoice`（官方 Safetensors ~2.49 GB）后，切换 `Kokoro 1.1 FP32 ↔ Qwen3 0.6B`，确认旧权重释放、Metal 加速加载及确定性音色。
-5. **窄屏弹层与主题一致性**：验证窄屏删除书签/划线/笔记立即消失；切换主题时底栏、排版面板、弹窗、`PopupMenu`、`SnackBar`（下载提示条）全量同步变色。
-6. **阅读常亮、搜索与后台稳定**：默认 `5 分钟` 无操作后释放常亮；朗读中全书/本章搜索不卡顿、空格不误暂停；模拟内存压力/锁屏后台播放不触发 `AnyhowException` 中断；停止听书后系统音乐焦点正常归还。
-7. **真机性能验收**：iOS 可拉取 `Documents/tts_perf.log` 检查 RTF 与 `thermalState`；Android 可通过 `logcat` `[TTS]` 与 `top -H` 确认 `NI=4` 与 `10s/24s` 迟滞休眠周期。
+2. **无缝播放、倍速与音质**：开启 Kokoro 1.1 FP32 连续听书，确认句间无缝衔接、无英文符号怪声、轻声字不吞字、响度稳定、切换 `0.7x–2.0x` 倍速即时生效且零重合成；确认可搜索并收藏全部 103 位音色。
+3. **纯旁白、多角色与自定义读音**：无自定义角色时全文统一单音色；有自定义角色时仅按配置替换；打开「角色配置」自动暂停、关闭自动续播；划词「读音」添加替换词后即时生效且不改原文。
+4. **桌面端双引擎与防跳句竞态**：在 macOS / Windows 切换 `Kokoro 1.1 FP32 ↔ Qwen3 0.6B`，确认旧权重释放、`SYNTH_EPOCH` 立即取消在途合成、换角色续播不发生提前跳句。
+5. **窄屏弹层、全局设置与主题一致性**：验证窄屏删除书签/划线/笔记立即消失；切换中英文界面、默认字体与导入字体即时生效；切换主题时全部浮层与下载提示条同步变色。
+6. **阅读常亮、回溯、睡眠淡出与后台稳定**：默认 `5 分钟` 无操作后释放常亮；暂停 ≥10 分钟或中断恢复回到句首 `300ms` 渐入；睡眠定时最后 `30s` 平滑淡出；后台播放不触发 `AnyhowException` 中断；停止听书归还焦点。
+7. **自动化回归与真机性能**：macOS 可执行 `KOKORO_MODEL_DIR=... cargo test --release --features sherpa-kokoro test_kokoro_regression_benchmark -- --ignored --nocapture` 验证 `RTF`/`active_rms_std`/`clipped`；iOS 拉取 `Documents/tts_perf.log`；Android 通过 `logcat [TTS]` 与 `top -H` 验证 `NI=+4`。

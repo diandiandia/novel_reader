@@ -2125,7 +2125,6 @@ dependencies = [
 [[package]]
 name = "qwen3-tts"
 version = "0.3.0"
-source = "git+https://github.com/TrevorS/qwen3-tts-rs.git#711ceee07cad92673f86de8997bdf54c30caa49f"
 dependencies = [
  "anyhow",
  "audioadapter-buffers",
@@ -2133,6 +2132,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "gemm 0.19.0",
  "half",
  "hound",
  "num-complex",

@@ -164,6 +164,94 @@ pub fn apply_peak_normalize(samples: &mut [f32], target_peak: f32) {
     }
 }
 
+/// 平滑软拐点限幅器：超过 `knee` 的瞬态峰值平滑压缩至 `ceiling` 以内，避免硬削波失真
+#[inline]
+fn soft_limit_sample(x: f32, knee: f32, ceiling: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= knee {
+        return x;
+    }
+    let headroom = (ceiling - knee).max(1e-4);
+    let excess = ax - knee;
+    let limited = knee + headroom * (excess / (headroom + excess));
+    x.signum() * limited.min(ceiling)
+}
+
+/// 基于有声段（Active Speech）RMS 的响度均衡归一化 + 软限幅：
+/// 忽略静音前导/尾音与停顿区间，将不同句子拉齐到一致的听感响度，并在过强瞬态处平滑限幅
+pub fn apply_rms_loudness_normalize(
+    samples: &mut [f32],
+    target_rms: f32,
+    min_gain: f32,
+    max_gain: f32,
+    ceiling: f32,
+) {
+    if samples.is_empty() {
+        return;
+    }
+    const ACTIVE_THRESHOLD: f32 = 0.006;
+    let mut active_sum_sq = 0.0f64;
+    let mut active_count = 0usize;
+    let mut total_sum_sq = 0.0f64;
+
+    for &s in samples.iter() {
+        let v = s as f64;
+        let sq = v * v;
+        total_sum_sq += sq;
+        if s.abs() >= ACTIVE_THRESHOLD {
+            active_sum_sq += sq;
+            active_count += 1;
+        }
+    }
+
+    let min_active = (samples.len() / 50).max(64).min(samples.len());
+    let active_rms = if active_count >= min_active {
+        (active_sum_sq / active_count as f64).sqrt() as f32
+    } else {
+        (total_sum_sq / samples.len() as f64).sqrt() as f32
+    };
+
+    // 纯静音或极微弱底噪不放大，避免放大环境嘶声
+    if active_rms < 0.004 {
+        return;
+    }
+
+    let gain = (target_rms / active_rms).clamp(min_gain, max_gain);
+    let knee = (ceiling * 0.88).min(ceiling - 0.04).max(0.5);
+    for s in samples.iter_mut() {
+        *s = soft_limit_sample(*s * gain, knee, ceiling);
+    }
+}
+
+/// 针对 Kokoro v1.1 的后处理管线：
+/// - 始终执行 65Hz 次声/直流高通滤波，清除声码器低频偏移
+/// - 若启用降噪，仅使用极温和的 -56dBFS 门限（0.0015 / 0.55x），绝不误伤汉语轻声母（q/x/s/sh/h）造成字间卡顿
+/// - 始终执行有声段 RMS 响度均衡 + 软限幅与短余弦淡入淡出（6ms），确保跨句音量一致且绝不吃掉句尾字音
+pub fn process_kokoro_pcm(samples: &mut [f32], sample_rate: u32, enable_denoise: bool) {
+    if samples.is_empty() {
+        return;
+    }
+    apply_highpass_filter(samples, sample_rate as f32, 65.0);
+    if enable_denoise {
+        apply_soft_noise_gate(samples, 0.0015, 0.55);
+    }
+    apply_rms_loudness_normalize(samples, 0.145, 0.35, 3.5, 0.92);
+    apply_cosine_fade(samples, sample_rate, 6.0);
+}
+
+/// 针对 Qwen3-TTS 的后处理管线：跳过强噪声门，保留句尾气声与轻辅音，
+/// 同时执行有声段 RMS 响度均衡、软限幅与 6ms 轻柔边缘淡入淡出。
+pub fn process_qwen3_pcm(samples: &mut [f32], sample_rate: u32, enable_denoise: bool) {
+    if samples.is_empty() {
+        return;
+    }
+    if enable_denoise {
+        apply_highpass_filter(samples, sample_rate as f32, 60.0);
+    }
+    apply_rms_loudness_normalize(samples, 0.145, 0.4, 3.0, 0.92);
+    apply_cosine_fade(samples, sample_rate, 6.0);
+}
+
 /// 判断文本是否包含可发声字符（字母、数字、中日韩文字）
 fn has_speakable_char(s: &str) -> bool {
     s.chars().any(|c| {
@@ -174,11 +262,22 @@ fn has_speakable_char(s: &str) -> bool {
     })
 }
 
+/// 判断字符是否为 CJK（中日韩）文字，用于避免在汉字与标点间插入触发 espeak-ng 的多余空格
+fn is_cjk_char(c: char) -> bool {
+    let code = c as u32;
+    (0x4E00..=0x9FFF).contains(&code)
+        || (0x3400..=0x4DBF).contains(&code)
+        || (0x3040..=0x30FF).contains(&code)
+        || (0xAC00..=0xD7AF).contains(&code)
+}
+
 /// 专为 Kokoro v1.1 + sherpa-onnx 设计的文本清洗：
-/// 规避 sherpa-onnx `KokoroMultiLangLexicon` 将特定符号交给 en-us `espeak-ng` 直接念出英文单词的缺陷：
+/// 规避 sherpa-onnx `KokoroMultiLangLexicon` 将特定符号/空格交给 en-us `espeak-ng` 的缺陷：
 /// - `！`/`!` 会被念成 "exclamation"（+1.15s）-> 转换为 `。`
 /// - `：` 会因上游 `{":",","}` 先于 `{"：",":"}` 替换而残留 `:` 并被念成 "colon"（+0.55s）-> 非数字时间场景转换为 `，`
-/// - 独立出现的 `/`, `\`, `@`, `#`, `$`, `%`, `&`, `*`, `+`, `=`, `→` 等符号会被念出英文名 -> 仅在数字语境保留，其余剥离
+/// - 书名号/方括号/间隔号 `《》〈〉【】[]{}·` 会把整句拆成多段并触发英文 espeak OOV -> 剥离以保持中文连贯韵律
+/// - 括号 `（）`/`()` 在句中转化为短逗号停顿，避免括注与正文粘连或触发 espeak
+/// - 中文之间及标点旁的多余空格（含全角空格、换行、制表符）会触发 `expr_not_chinese` 拆分 token 批并打乱字间停顿 -> 仅保留英文/数字词间空格
 pub fn sanitize_for_kokoro(raw: &str) -> String {
     let base = sanitize_tts_text(raw);
     if base.is_empty() {
@@ -204,7 +303,7 @@ pub fn sanitize_for_kokoro(raw: &str) -> String {
                     Some('，')
                 }
             }
-            // 保留 2026/05/01 这类日期斜杠给 FST，其余剥离（避免朗读 "slash"/"backslash"）
+            // 保留 2026/05/01 这类日期斜杠给 FST，其余仅在 ASCII 词间保留分隔空格
             '/' => {
                 if prev_digit && next_digit {
                     Some('/')
@@ -213,6 +312,12 @@ pub fn sanitize_for_kokoro(raw: &str) -> String {
                 }
             }
             '\\' => Some(' '),
+            // 全角空格/换行/制表符统一先归一化为空格候选，后续按上下文裁剪
+            '\u{3000}' | '\u{00A0}' | '\t' | '\n' | '\r' => Some(' '),
+            // 中文圆括号在句中转换为自然短停顿；若在句首则随后被前导标点裁剪
+            '（' | '）' | '(' | ')' => Some('，'),
+            // 书名号/方括号/中点直接剥离，防止打断 `expr_chinese` 连续切词
+            '《' | '》' | '〈' | '〉' | '【' | '】' | '[' | ']' | '{' | '}' | '·' => None,
             // 仅在紧邻数字时保留货币/百分比/算术符号，否则剥离
             '$' | '%' | '+' | '=' => {
                 if prev_digit || next_digit {
@@ -240,13 +345,25 @@ pub fn sanitize_for_kokoro(raw: &str) -> String {
             if prev_punct.is_some() {
                 continue;
             }
+            // 去掉标点前可能残留的无意义 ASCII 空格
+            while out.ends_with(' ') {
+                out.pop();
+            }
             prev_punct = Some(c);
             out.push(c);
         } else if c == ' ' {
-            if !out.ends_with(' ') && !out.is_empty() {
+            // 仅当左侧是 ASCII 字母数字（且不在标点后）时暂存空格，若右侧是 CJK 则下面写入时自动清除
+            let prev_is_ascii_word = out
+                .chars()
+                .last()
+                .is_some_and(|p| p.is_ascii_alphanumeric());
+            if prev_is_ascii_word {
                 out.push(' ');
             }
         } else {
+            if out.ends_with(' ') && (is_cjk_char(c) || !c.is_ascii_alphanumeric()) {
+                out.pop();
+            }
             prev_punct = None;
             out.push(c);
         }
@@ -264,8 +381,98 @@ pub fn sanitize_for_kokoro(raw: &str) -> String {
     }
 }
 
+/// 识别会触发 TTS 怪音/Unknown token 的 Emoji、控制字符、零宽字符与装饰排版符号
+fn is_noise_symbol(c: char) -> bool {
+    let code = c as u32;
+    c.is_control()
+        || (0x200B..=0x200F).contains(&code)
+        || (0x202A..=0x202E).contains(&code)
+        || (0x2060..=0x206F).contains(&code)
+        || code == 0xFEFF
+        || (0xFE00..=0xFE0F).contains(&code)
+        || (0xE0100..=0xE01EF).contains(&code)
+        || (0x2500..=0x259F).contains(&code)
+        || (0x2600..=0x27BF).contains(&code)
+        || (0x1F000..=0x1FAFF).contains(&code)
+        || matches!(
+            c,
+            '@' | '&' | '^' | '`' | '|' | '<' | '>' | '→' | '←' | '↑' | '↓' | '•' | '※'
+                | '★' | '☆' | '◆' | '◇' | '■' | '□' | '●' | '○'
+        )
+}
+
+/// 专为 Qwen3-TTS 设计的深度文本清洗：
+/// - 剥离 Emoji/零宽字符/装饰符号/书名号/中点，避免自回归模型产生叹气、咂嘴或电子怪音
+/// - 清除中文之间及标点旁的多余空白，保持语义连贯
+/// - 将句尾残留的逗号/冒号/顿号收口为句号 `。`，促使模型利落收音并及时触发 EOS
+pub fn sanitize_for_qwen3(raw: &str) -> String {
+    let base = sanitize_tts_text(raw);
+    if base.is_empty() {
+        return base;
+    }
+
+    let mut out = String::with_capacity(base.len());
+    let mut prev_punct = false;
+    for ch in base.chars() {
+        if is_noise_symbol(ch)
+            || matches!(ch, '《' | '》' | '〈' | '〉' | '【' | '】' | '[' | ']' | '{' | '}' | '·' | '/' | '\\')
+        {
+            continue;
+        }
+        let mapped = match ch {
+            '（' | '）' | '(' | ')' | '：' | ':' => '，',
+            '\u{3000}' | '\u{00A0}' | '\t' | '\n' | '\r' => ' ',
+            other => other,
+        };
+        let is_punct = matches!(
+            mapped,
+            '，' | '。' | '！' | '？' | '；' | '：' | '、' | ',' | '.' | '!' | '?' | ';' | ':'
+        );
+        if is_punct {
+            if prev_punct {
+                continue;
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(mapped);
+            prev_punct = true;
+        } else if mapped == ' ' {
+            if out
+                .chars()
+                .last()
+                .is_some_and(|p| p.is_ascii_alphanumeric())
+            {
+                out.push(' ');
+            }
+        } else {
+            if out.ends_with(' ') && (is_cjk_char(mapped) || !mapped.is_ascii_alphanumeric()) {
+                out.pop();
+            }
+            prev_punct = false;
+            out.push(mapped);
+        }
+    }
+
+    let mut trimmed = out
+        .trim()
+        .trim_start_matches(['，', '、', ',', '。', '.', '：', ':'])
+        .trim()
+        .to_string();
+    // 句尾若是逗号/顿号/冒号，自回归模型容易持续吐气或等下句产生怪音，收口为句号
+    if matches!(trimmed.chars().last(), Some('，' | '、' | ',' | '：' | ':')) {
+        trimmed.pop();
+        trimmed.push('。');
+    }
+    if has_speakable_char(&trimmed) {
+        trimmed
+    } else {
+        String::new()
+    }
+}
+
 /// 清洗送入 TTS 推理的文本（不影响 UI 原文展示与高亮偏移）：
-/// - 移除引号包裹与多余控制符，避免 Kokoro 报 Unknown token 或 Qwen3 幻觉出叹气/怪声
+/// - 移除引号包裹与多余控制符/Emoji，避免 Kokoro 报 Unknown token 或 Qwen3 幻觉出叹气/怪声
 /// - 将省略号（…… / ...）、破折号（——）、波浪线（~）收敛为自然短停顿，抑制异常拉长音
 /// - 合并连续重复标点（！！！ -> ！、？？？ -> ？），返回为空时跳过推理
 pub fn sanitize_tts_text(raw: &str) -> String {
@@ -274,11 +481,12 @@ pub fn sanitize_tts_text(raw: &str) -> String {
     let mut chars = raw.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        // 丢弃引号与装饰性括号，避免模型把符号当成语气怪声
+        // 丢弃引号与装饰性符号/Emoji，避免模型把符号当成语气怪声或 Unknown token
         if matches!(
             ch,
             '“' | '”' | '「' | '」' | '『' | '』' | '"' | '‘' | '’' | '*' | '#' | '_'
-        ) {
+        ) || (ch != '\n' && ch != '\r' && ch != '\t' && is_noise_symbol(ch))
+        {
             continue;
         }
         // 省略号 / 破折号 / 波浪号统一收敛为单个逗号停顿
@@ -512,7 +720,57 @@ pub fn trim_edge_silence(
     }
 }
 
-/// 裁剪尾部过长静音（例如 Qwen3 漏触发 EOS 后拖出的空白），保留 `keep_tail_ms` 自然余音
+/// 跨分段播放时（如 just_audio / media_kit 队列切段）句末保留的自然尾音长度（毫秒），
+/// 预留充足缓冲以防止播放器提前触发 completed 或吞掉句尾轻音。
+pub fn kokoro_outer_tail_ms(text: &str) -> u32 {
+    match text.trim_end().chars().last() {
+        Some('。' | '！' | '？' | '；' | '…' | '!' | '?' | ';') => 180,
+        Some('，' | '、' | '：' | ',' | ':') => 120,
+        _ => 110,
+    }
+}
+
+/// 保守裁剪首尾多余静音（如 Kokoro 句首/句末自带的冗余空白），
+/// 使用自适应低门限 `min(threshold, peak * 0.006)` 保护轻柔句尾不被误切，
+/// 保留固定的自然呼吸缓冲 `[keep_head_ms, keep_tail_ms]`。
+pub fn trim_edge_silence_conservative(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    threshold: f32,
+    keep_head_ms: u32,
+    keep_tail_ms: u32,
+) {
+    if samples.is_empty() {
+        return;
+    }
+    let peak = samples.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+    if peak < 0.001 {
+        return;
+    }
+    let eff_threshold = threshold.min(peak * 0.006).max(0.0005);
+    let Some(first_active) = samples.iter().position(|s| s.abs() >= eff_threshold) else {
+        return;
+    };
+    let Some(last_active) = samples.iter().rposition(|s| s.abs() >= eff_threshold) else {
+        return;
+    };
+    let keep_head = ((sample_rate as u64 * keep_head_ms as u64) / 1000) as usize;
+    let keep_tail = ((sample_rate as u64 * keep_tail_ms as u64) / 1000) as usize;
+    let start = first_active.saturating_sub(keep_head);
+    let end = (last_active + 1 + keep_tail).min(samples.len());
+    if start >= end {
+        return;
+    }
+    if end < samples.len() {
+        samples.truncate(end);
+    }
+    if start > 0 {
+        samples.drain(0..start);
+    }
+}
+
+/// 裁剪尾部过长静音（例如 Qwen3 漏触发 EOS 后拖出的空白），保留 `keep_tail_ms` 自然余音。
+/// 使用自适应低门限 `min(threshold, peak * 0.006)` 保护轻柔句尾辅音与轻声字不被误切。
 pub fn trim_trailing_silence(
     samples: &mut Vec<f32>,
     sample_rate: u32,
@@ -522,7 +780,12 @@ pub fn trim_trailing_silence(
     if samples.is_empty() {
         return;
     }
-    let Some(last_active) = samples.iter().rposition(|s| s.abs() >= threshold) else {
+    let peak = samples.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+    if peak < 0.001 {
+        return;
+    }
+    let eff_threshold = threshold.min(peak * 0.006).max(0.0005);
+    let Some(last_active) = samples.iter().rposition(|s| s.abs() >= eff_threshold) else {
         return;
     };
     let keep = ((sample_rate as u64 * keep_tail_ms as u64) / 1000) as usize;
@@ -607,6 +870,23 @@ mod tests {
     }
 
     #[test]
+    fn test_sanitize_for_qwen3() {
+        assert_eq!(
+            sanitize_for_qwen3("“哎……你别走！！！”❓"),
+            "哎，你别走！"
+        );
+        assert_eq!(
+            sanitize_for_qwen3("笑道：“被你们发现了……”"),
+            "笑道，被你们发现了。"
+        );
+        assert_eq!(
+            sanitize_for_qwen3("他翻开《山海经》（注释）看到林·墨\n🔥"),
+            "他翻开山海经，注释，看到林墨"
+        );
+        assert_eq!(sanitize_for_qwen3("❓✨"), "");
+    }
+
+    #[test]
     fn test_sanitize_for_kokoro() {
         assert_eq!(sanitize_for_kokoro("“无需客套！”"), "无需客套。");
         assert_eq!(sanitize_for_kokoro("“披着吧!”"), "披着吧。");
@@ -620,8 +900,13 @@ mod tests {
         assert_eq!(sanitize_for_kokoro("你好@世界→测试=完成"), "你好世界测试完成");
         assert_eq!(
             sanitize_for_kokoro("下载：http://example.com/a\\b"),
-            "下载，http， example.com a b"
+            "下载，http，example.com a b"
         );
+        assert_eq!(
+            sanitize_for_kokoro("他看了一眼《道德经》（注释）与哈利·波特\n林 墨"),
+            "他看了一眼道德经，注释，与哈利波特林墨"
+        );
+        assert_eq!(sanitize_for_kokoro("Hello world 你 好"), "Hello world你好");
         assert_eq!(sanitize_for_kokoro("“！”"), "");
     }
 
@@ -680,5 +965,43 @@ mod tests {
             assert!(!cleaned.contains('！') && !cleaned.contains('!'), "corpus case {name} leaked exclamation");
             assert!(!cleaned.contains('@') && !cleaned.contains('→'), "corpus case {name} leaked symbol");
         }
+    }
+
+    #[test]
+    fn test_rms_loudness_normalize_matches_quiet_and_loud_signals() {
+        fn active_rms(samples: &[f32]) -> f32 {
+            let active: Vec<f32> = samples.iter().copied().filter(|x| x.abs() >= 0.006).collect();
+            let sum_sq: f64 = active.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            (sum_sq / active.len().max(1) as f64).sqrt() as f32
+        }
+
+        let sr = 24_000;
+        let len = sr / 2;
+        let mut quiet: Vec<f32> = (0..len)
+            .map(|i| 0.06 * (2.0 * PI * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut loud: Vec<f32> = (0..len)
+            .map(|i| 0.65 * (2.0 * PI * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        // 加一段长尾静音，验证 RMS 计算不会被静音拖偏
+        quiet.extend(std::iter::repeat(0.0).take(sr / 2));
+
+        process_kokoro_pcm(&mut quiet, sr as u32, true);
+        process_kokoro_pcm(&mut loud, sr as u32, false);
+
+        let rms_q = active_rms(&quiet);
+        let rms_l = active_rms(&loud);
+        assert!((rms_q - rms_l).abs() < 0.025, "rms_q={rms_q}, rms_l={rms_l}");
+        assert!(loud.iter().all(|s| s.abs() <= 0.92 + 1e-4));
+    }
+
+    #[test]
+    fn test_trim_edge_silence_conservative() {
+        let mut samples = vec![0.0f32; 4800]; // 200ms leading silence
+        samples.extend(vec![0.3f32; 2400]); // 100ms speech
+        samples.extend(vec![0.0f32; 6000]); // 250ms trailing silence
+        trim_edge_silence_conservative(&mut samples, 24_000, 0.004, 20, 50);
+        // 20ms head (480) + 100ms speech (2400) + 50ms tail (1200) = 4080 samples
+        assert_eq!(samples.len(), 4080);
     }
 }

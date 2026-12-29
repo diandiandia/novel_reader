@@ -27,13 +27,27 @@ fn main() {
     let kokoro_voices: &[(&str, i32, &str)] = &[
         ("zm_009", 58, zh_text),
         ("zm_010", 59, zh_text),
+        ("zm_011", 60, zh_text),
+        ("zm_012", 61, zh_text),
+        ("zm_013", 62, zh_text),
         ("zm_016", 65, zh_text),
         ("zm_025", 67, zh_text),
+        ("zm_041", 75, zh_text),
+        ("zm_045", 76, zh_text),
+        ("zm_097", 100, zh_text),
         ("zf_001", 3, zh_text),
         ("zf_002", 4, zh_text),
         ("zf_008", 10, zh_text),
+        ("zf_017", 11, zh_text),
         ("zf_018", 12, zh_text),
+        ("zf_021", 14, zh_text),
+        ("zf_027", 19, zh_text),
+        ("zf_036", 22, zh_text),
+        ("zf_043", 27, zh_text),
+        ("zf_088", 52, zh_text),
         ("af_maple", 0, en_text),
+        ("af_sol", 1, en_text),
+        ("bf_vale", 2, en_text),
     ];
 
     for (voice_id, sid, text) in kokoro_voices {

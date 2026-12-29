@@ -1,14 +1,21 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{anyhow, Result};
 use crate::role_engine::{split_long_text, MAX_TTS_SENTENCE_CHARS};
 #[cfg(feature = "desktop-qwen3")]
-use super::dsp::pause_ms_after_chunk;
+use super::dsp::{apply_cosine_fade, pause_ms_after_chunk};
 use super::dsp::{
-    apply_cosine_fade, apply_highpass_filter, apply_peak_normalize, encode_wav_pcm16,
-    sanitize_tts_text, trim_trailing_silence,
+    encode_wav_pcm16, process_qwen3_pcm, sanitize_for_qwen3, trim_trailing_silence,
 };
 use super::engine::{SynthesisRequest, SynthesizedAudio, TtsEngine, TtsEngineKind, VoiceProfile};
 
+/// 全局合成代次计数：用户切句/停止/切引擎时自增，使已过期的 Qwen3 推理立即在下一帧中断释放互斥锁
+static SYNTH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 取消当前正在进行的或排队中的 Qwen3 合成请求
+pub fn cancel_active_synthesis() {
+    SYNTH_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
 /// Qwen3-TTS 单片上限与全局 80 字对齐，避免过短切片反复重置韵律并产生额外 decode 开销
 const QWEN3_MAX_CHUNK_CHARS: usize = MAX_TTS_SENTENCE_CHARS;
 
@@ -16,35 +23,37 @@ const QWEN3_MAX_CHUNK_CHARS: usize = MAX_TTS_SENTENCE_CHARS;
 /// Qwen3-TTS 0.6B 默认 `max_length=2048`（约 164 秒音频），偶发漏触发 EOS 时会导致单句卡死 ~98 秒
 /// 并占用数 GB 显存；按文本估算合理上限可避免无限转圈，同时为 80 字内正常语速留足余量。
 pub fn estimate_max_frames(text: &str) -> usize {
-    let mut est_secs = 1.6f32;
+    let mut est_secs = 2.0f32;
     for ch in text.chars() {
         let code = ch as u32;
         if (0x4E00..=0x9FFF).contains(&code)
             || (0x3040..=0x30FF).contains(&code)
             || (0xAC00..=0xD7AF).contains(&code)
         {
-            est_secs += 0.36;
+            est_secs += 0.44;
         } else if ch.is_ascii_alphanumeric() {
-            est_secs += 0.10;
+            est_secs += 0.12;
         } else if matches!(
             ch,
             '，' | '。' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';' | ':'
         ) {
-            est_secs += 0.45;
+            est_secs += 0.50;
         } else if !ch.is_whitespace() {
             est_secs += 0.08;
         }
     }
-    ((est_secs * 12.5).ceil() as usize).clamp(36, 260)
+    ((est_secs * 12.5).ceil() as usize).clamp(48, 320)
 }
 
 /// Qwen3-TTS-12Hz-0.6B-CustomVoice 官方内置 9 种精品多语种音色
-/// 注意：官方 config.json 中 Dylan 为北京话方言，Eric 为四川话方言；标准普通话优先推荐 Uncle_Fu / Serena / Vivian
+/// 注意：官方 config.json 中 Dylan 为北京话方言，Eric 为四川话方言；
+/// 实测 Serena / Vivian 在 0.6B + Q4K + non_streaming 下音色最稳定、无叹气怪音，故默认旁白首选 Serena；
+/// Uncle_Fu 在 0.6B 中情绪与气声起伏较大，保留可选。
 pub fn official_qwen3_custom_voices() -> Vec<VoiceProfile> {
     vec![
-        VoiceProfile { voice_id: "Uncle_Fu".into(), speaker_sid: 0, display_name: "沉稳大叔 · Uncle_Fu（普通话）".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "Serena".into(),   speaker_sid: 3, display_name: "温柔女声 · Serena（普通话）".into(),  gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "Vivian".into(),   speaker_sid: 4, display_name: "明快女声 · Vivian（普通话）".into(),  gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "Serena".into(),   speaker_sid: 3, display_name: "温柔女声 · Serena（普通话 · 最稳）".into(),  gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "Vivian".into(),   speaker_sid: 4, display_name: "明快女声 · Vivian（普通话 · 稳定）".into(),  gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "Uncle_Fu".into(), speaker_sid: 0, display_name: "沉稳大叔 · Uncle_Fu（普通话 · 0.6B 易波动）".into(), gender: "male".into(), language: "zh".into(), recommended: false },
         VoiceProfile { voice_id: "Dylan".into(),    speaker_sid: 1, display_name: "北京话男声 · Dylan（方言）".into(),   gender: "male".into(), language: "zh".into(), recommended: false },
         VoiceProfile { voice_id: "Eric".into(),     speaker_sid: 2, display_name: "四川话男声 · Eric（方言）".into(),    gender: "male".into(), language: "zh".into(), recommended: false },
         VoiceProfile { voice_id: "Ryan".into(),     speaker_sid: 5, display_name: "动感英文男声 · Ryan".into(), gender: "male".into(), language: "en".into(), recommended: false },
@@ -66,7 +75,13 @@ impl DesktopAccelerator {
         match self {
             DesktopAccelerator::Metal => "macOS Metal (Candle)",
             DesktopAccelerator::Cuda => "CUDA (Candle)",
-            DesktopAccelerator::Cpu => "CPU (Candle)",
+            DesktopAccelerator::Cpu => {
+                if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+                    "CPU (Candle Q4_K AVX2)"
+                } else {
+                    "CPU (Candle Q4_K)"
+                }
+            }
         }
     }
 }
@@ -166,6 +181,7 @@ impl Qwen3CustomVoiceEngine {
 
         #[cfg(feature = "desktop-qwen3")]
         let (model, accelerator) = {
+            qwen3_tts::init_optimal_cpu_threads();
             let device = qwen3_tts::auto_device()
                 .map_err(|e| anyhow!("初始化 Qwen3-TTS 计算设备失败: {e}"))?;
             let accel = if device.is_metal() {
@@ -216,7 +232,7 @@ impl Qwen3CustomVoiceEngine {
             "Aiden" => ("Aiden", 6),
             "Ono_Anna" => ("Ono_Anna", 7),
             "Sohee" => ("Sohee", 8),
-            _ => ("Uncle_Fu", 0),
+            _ => ("Serena", 3),
         }
     }
 }
@@ -235,7 +251,7 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
     }
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesizedAudio> {
-        let cleaned = sanitize_tts_text(req.text.trim());
+        let cleaned = sanitize_for_qwen3(req.text.trim());
         if cleaned.is_empty() {
             let silence = vec![0.0f32; (self.sample_rate as usize) / 10]; // 100ms 静音跳过纯标点
             return Ok(SynthesizedAudio {
@@ -250,13 +266,21 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
 
         #[cfg(feature = "desktop-qwen3")]
         let mut samples: Vec<f32> = {
+            let my_epoch = SYNTH_EPOCH.load(Ordering::SeqCst);
             let speaker = map_speaker(speaker_name);
             let model_guard = self.model.lock();
+            if SYNTH_EPOCH.load(Ordering::SeqCst) != my_epoch {
+                return Err(anyhow!("Synthesis cancelled"));
+            }
             let mut merged = Vec::new();
             let total_chunks = chunks.len();
             for (idx, (_, _, chunk_text)) in chunks.into_iter().enumerate() {
+                if SYNTH_EPOCH.load(Ordering::SeqCst) != my_epoch {
+                    return Err(anyhow!("Synthesis cancelled"));
+                }
                 let lang = map_language(detect_language_tag(&chunk_text, speaker_name));
-                // 面向听书的标准朗读参数：收紧采样并固定说话人种子，抑制 CPU/Metal 路径分叉导致的笑声/怪声
+                // 面向听书的标准朗读参数：在避免静音塌缩（过低 0.25 易塌缩）的前提下收紧采样并固定说话人种子，
+                // 抑制 CPU/Metal 路径分叉导致的笑声/怪声（实测 CPU F32 下 0.35/12/0.70 收敛至 greedy 且零塌缩）。
                 let options = qwen3_tts::SynthesisOptions {
                     max_length: estimate_max_frames(&chunk_text),
                     temperature: 0.35,
@@ -266,14 +290,21 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
                     seed: Some(42 + speaker_idx as u64),
                     ..Default::default()
                 };
+                let cancel_pred = || SYNTH_EPOCH.load(Ordering::Relaxed) != my_epoch;
                 let mut chunk_samples = model_guard
-                    .synthesize_with_voice(&chunk_text, speaker, lang, Some(options))
+                    .synthesize_with_voice_cancellable(
+                        &chunk_text,
+                        speaker,
+                        lang,
+                        Some(options),
+                        Some(&cancel_pred),
+                    )
                     .map_err(|e| anyhow!("Qwen3-TTS 合成失败: {e}"))?
                     .samples;
-                // 裁剪偶发漏 EOS 拖出的过长静音尾部，避免句尾干等发闷
-                trim_trailing_silence(&mut chunk_samples, self.sample_rate, 0.008, 120);
+                // 低门限自适应裁剪漏 EOS 拖出的纯静音尾，同时保留 280ms 自然尾音避免吞字
+                trim_trailing_silence(&mut chunk_samples, self.sample_rate, 0.0015, 280);
                 if total_chunks > 1 {
-                    apply_cosine_fade(&mut chunk_samples, self.sample_rate, 12.0);
+                    apply_cosine_fade(&mut chunk_samples, self.sample_rate, 6.0);
                 }
                 merged.extend_from_slice(&chunk_samples);
                 if idx + 1 < total_chunks {
@@ -295,13 +326,9 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
             vec![0.0f32; (est_secs * self.sample_rate as f32) as usize]
         };
 
-        // Qwen3 声码器本身底噪极低，跳过强噪声门以免切掉句尾轻音/气声
-        trim_trailing_silence(&mut samples, self.sample_rate, 0.008, 120);
-        if req.enable_denoise {
-            apply_highpass_filter(&mut samples, self.sample_rate as f32, 60.0);
-        }
-        apply_peak_normalize(&mut samples, 0.92);
-        apply_cosine_fade(&mut samples, self.sample_rate, 12.0);
+        // Qwen3 声码器本身底噪极低：低门限保守裁尾并留足 280ms 余音防吞字，再做有声段 RMS 均衡
+        trim_trailing_silence(&mut samples, self.sample_rate, 0.0015, 280);
+        process_qwen3_pcm(&mut samples, self.sample_rate, req.enable_denoise);
 
         let duration_ms =
             ((samples.len() as f64 / self.sample_rate as f64) * 1000.0).round() as u32;
@@ -323,7 +350,7 @@ mod tests {
         let voices = official_qwen3_custom_voices();
         assert_eq!(voices.len(), 9);
         assert_eq!(Qwen3CustomVoiceEngine::resolve_speaker_id("Vivian"), ("Vivian", 4));
-        assert_eq!(Qwen3CustomVoiceEngine::resolve_speaker_id("Unknown"), ("Uncle_Fu", 0));
+        assert_eq!(Qwen3CustomVoiceEngine::resolve_speaker_id("Unknown"), ("Serena", 3));
     }
 
     #[test]
@@ -337,11 +364,11 @@ mod tests {
     #[test]
     fn test_estimate_max_frames_bounds() {
         let tiny = estimate_max_frames("好。");
-        assert!(tiny >= 36 && tiny <= 48, "tiny={tiny}");
+        assert!(tiny >= 48 && tiny <= 56, "tiny={tiny}");
         let short_zh = estimate_max_frames("你好，这是一段测试语音。");
-        assert!(short_zh >= 65 && short_zh <= 90, "short_zh={short_zh}");
+        assert!(short_zh >= 80 && short_zh <= 120, "short_zh={short_zh}");
         let long_zh = estimate_max_frames(&"雨".repeat(80));
-        assert_eq!(long_zh, 260);
+        assert_eq!(long_zh, 320);
     }
 
     #[test]

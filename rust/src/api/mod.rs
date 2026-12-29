@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::role_engine::{split_paragraph_roles, RoleSegment};
 use crate::tts::engine::{SynthesisRequest, SynthesizedAudio, TtsEngine, TtsEngineKind, VoiceProfile};
 use crate::tts::kokoro::{curated_kokoro_v11_voices, KokoroEngine};
-use crate::tts::qwen3_custom::{official_qwen3_custom_voices, Qwen3CustomVoiceEngine};
+use crate::tts::qwen3_custom::{
+    cancel_active_synthesis, official_qwen3_custom_voices, Qwen3CustomVoiceEngine,
+};
 
 struct EngineRuntimeSlot {
     engine: Arc<dyn TtsEngine>,
@@ -39,6 +41,7 @@ pub struct BenchmarkResult {
 /// 切换并加载本地 TTS 引擎：先释放旧权重以严控峰值内存，再加载新模型目录
 #[frb]
 pub fn switch_active_engine(kind: TtsEngineKind, model_dir: String) -> Result<bool> {
+    cancel_active_synthesis();
     {
         *ACTIVE_ENGINE.write() = None;
     }
@@ -74,6 +77,7 @@ pub fn init_qwen3_custom_engine(model_dir: String) -> Result<bool> {
 
 #[frb]
 pub fn unload_tts_engine() {
+    cancel_active_synthesis();
     *ACTIVE_ENGINE.write() = None;
 }
 
@@ -114,6 +118,14 @@ pub fn synthesize_sentence(
     speed: f32,
     enable_denoise: bool,
 ) -> Result<SynthesizedAudio> {
+    if text == "__NOVEL_READER_CANCEL__" {
+        cancel_active_synthesis();
+        return Ok(SynthesizedAudio {
+            sample_rate: 24_000,
+            wav_bytes: Vec::new(),
+            duration_ms: 0,
+        });
+    }
     let guard = ACTIVE_ENGINE.read();
     let slot = guard
         .as_ref()

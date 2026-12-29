@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:novel_reader/features/tts_player/kokoro_voices.dart';
+import 'package:novel_reader/features/tts_player/qwen3_voices.dart';
 import 'package:novel_reader/features/tts_player/rust_tts_bridge.dart';
 import 'package:novel_reader/features/tts_player/tts_controller.dart';
 
@@ -88,5 +90,34 @@ void main() {
       ),
       isNull,
     );
+  });
+
+  test('kKokoroVoices provides 10 zh M/F, 3 native en F, and 5 en-recommended M/F', () {
+    final zhMales = kKokoroVoices
+        .where((v) => v.voiceId.startsWith('zm_') && v.gender == 'male')
+        .toList();
+    final zhFemales = kKokoroVoices
+        .where((v) => v.voiceId.startsWith('zf_') && v.gender == 'female')
+        .toList();
+    final nativeEnFemales = kKokoroVoices
+        .where((v) => v.language == 'en' && v.gender == 'female')
+        .toList();
+    final enRecMales = kKokoroVoices
+        .where((v) => v.englishRecommended && v.gender == 'male')
+        .toList();
+    final enRecFemales = kKokoroVoices
+        .where((v) => v.englishRecommended && v.gender == 'female')
+        .toList();
+    expect(zhMales.length, 45);
+    expect(zhFemales.length, 55);
+    expect(kKokoroVoices.where((v) => v.recommended && v.voiceId.startsWith('zm_')).length, 9);
+    expect(kKokoroVoices.where((v) => v.recommended && v.voiceId.startsWith('zf_')).length, 9);
+    expect(nativeEnFemales.length, 3);
+    expect(enRecMales.length, 5);
+    expect(enRecFemales.length, 5);
+    expect(kKokoroVoices.map((v) => v.voiceId).toSet().length, kKokoroVoices.length);
+    expect(kKokoroVoices.map((v) => v.sid).toSet().length, kKokoroVoices.length);
+    // Qwen3 保持官方 9 音色不变
+    expect(kQwen3CustomVoices.length, 9);
   });
 }

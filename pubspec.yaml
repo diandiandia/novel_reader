@@ -29,6 +29,9 @@ dependencies:
   flutter_rust_bridge: 2.7.0
   material_ui: ^1.14.0
   battery_plus: ^7.1.2
+  just_audio_media_kit:
+    path: third_party/just_audio_media_kit
+  media_kit_libs_windows_audio: ^1.0.9
 
 dev_dependencies:
   flutter_test:

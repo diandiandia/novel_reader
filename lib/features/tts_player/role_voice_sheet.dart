@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -10,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/database/app_database.dart';
+import '../../core/i18n/app_locale.dart';
 import '../../core/platform/interaction_mode.dart';
 import '../../core/theme/reader_theme.dart';
 import 'kokoro_voices.dart';
@@ -37,7 +40,9 @@ Future<void> showRoleVoiceSheet({
   String? qwen3ModelDir,
   Future<bool> Function(TtsEngineType engine)? onSwitchEngine,
   VoidCallback? onOpenModelManager,
+  AppStrings strings = AppStrings.zh,
 }) async {
+  final s = strings;
   const uuid = Uuid();
   const favPrefsKey = 'favorite_kokoro_voices';
   Set<String> favoriteVoiceIds = {};
@@ -118,41 +123,152 @@ Future<void> showRoleVoiceSheet({
   String? previewError;
   String? pickingRoleName;
   bool managingPronunciations = false;
-  String voiceFilter = 'recommended'; // 'recommended' | 'all' | 'favorite' | 'female' | 'male' | 'en'
+  String voiceFilter = 'recommended'; // 'recommended' | 'all' | 'favorite' | 'female' | 'male' | 'en' | 'en_rec'
   String voiceSearch = '';
   final previewPlayer = AudioPlayer();
   File? lastPreviewFile;
+  Set<String>? bundledPreviewAssets;
   final supportsDesktopEngines =
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+
+  Future<bool> hasBundledPreview(String assetPath) async {
+    if (bundledPreviewAssets == null) {
+      try {
+        final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+        bundledPreviewAssets = manifest.listAssets().toSet();
+      } catch (_) {
+        bundledPreviewAssets = const <String>{};
+      }
+    }
+    return bundledPreviewAssets!.contains(assetPath);
+  }
+
+  Future<String?> playPreviewAndWait(int? expectedDurMs) async {
+    final completer = Completer<String?>();
+    bool seenActive = false;
+    Duration lastPos = Duration.zero;
+    final durMs = expectedDurMs != null && expectedDurMs > 0
+        ? expectedDurMs
+        : (previewPlayer.duration?.inMilliseconds ?? 0);
+    final minWallMs =
+        durMs > 400 ? (durMs * 0.90).round().clamp(0, 60000) : 0;
+    final minPosMs = durMs > 400 ? (durMs * 0.88).round() : 0;
+    final playStartedAt = DateTime.now();
+    Timer? drainTimer;
+    Timer? safetyTimer;
+
+    void finish(String? err) {
+      drainTimer?.cancel();
+      safetyTimer?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(err);
+      }
+    }
+
+    final posSub = previewPlayer.positionStream.listen((pos) {
+      if (pos > lastPos) lastPos = pos;
+    });
+    final errSub = previewPlayer.playbackEventStream.listen(
+      (_) {},
+      onError: (Object err) {
+        finish(s.t(
+          '试听播放失败：$err',
+          'Preview playback failed: $err',
+        ));
+      },
+    );
+    final stateSub = previewPlayer.playerStateStream.listen((ps) {
+      if (ps.processingState == ProcessingState.ready ||
+          ps.processingState == ProcessingState.buffering ||
+          ps.processingState == ProcessingState.loading) {
+        seenActive = true;
+      } else if (ps.processingState == ProcessingState.completed &&
+          (seenActive || lastPos > Duration.zero)) {
+        final elapsedMs =
+            DateTime.now().difference(playStartedAt).inMilliseconds;
+        final playedEnough = durMs <= 400 ||
+            lastPos.inMilliseconds >= minPosMs ||
+            elapsedMs >= minWallMs;
+        if (playedEnough) {
+          if (Platform.isWindows) {
+            drainTimer ??= Timer(
+              const Duration(milliseconds: 180),
+              () => finish(null),
+            );
+          } else {
+            finish(null);
+          }
+        }
+      } else if (ps.processingState == ProcessingState.idle && seenActive) {
+        finish(null);
+      }
+    });
+
+    final timeoutMs = (durMs > 0 ? durMs + 3000 : 12000).clamp(3000, 30000);
+    safetyTimer = Timer(Duration(milliseconds: timeoutMs), () => finish(null));
+
+    unawaited(
+      Future<void>(() async {
+        try {
+          await previewPlayer.play();
+        } catch (e) {
+          finish(s.t('试听播放失败：$e', 'Preview playback failed: $e'));
+        }
+      }),
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      drainTimer?.cancel();
+      safetyTimer.cancel();
+      await posSub.cancel();
+      await errSub.cancel();
+      await stateSub.cancel();
+    }
+  }
 
   Future<String?> playPreviewAssetOrSynth(
     String roleName,
     KokoroVoiceOption voice,
   ) async {
-    final assetPath =
-        'assets/voice_previews/${currentEngine.engineKey}_${voice.voiceId}.m4a';
-    try {
-      await previewPlayer.stop();
-      await previewPlayer.setAsset(assetPath, initialPosition: Duration.zero);
-      final done = previewPlayer.playerStateStream.firstWhere(
-        (ps) =>
-            ps.processingState == ProcessingState.completed ||
-            ps.processingState == ProcessingState.idle,
-      );
-      previewPlayer.play();
-      await done;
-      return null;
-    } catch (_) {
-      // 找不到预置试听资源时回退到本地 Rust 实时合成
+    final baseAsset =
+        'assets/voice_previews/${currentEngine.engineKey}_${voice.voiceId}';
+    // 先查 AssetManifest（优先 .m4a，其次 .wav），避免对无预置资源的音色盲目调用 setAsset
+    // 导致 Windows media_kit 触发异步 error -> idle 从而吞掉随后的实时合成试听
+    String? matchedAsset;
+    for (final candidate in ['$baseAsset.m4a', '$baseAsset.wav']) {
+      if (await hasBundledPreview(candidate)) {
+        matchedAsset = candidate;
+        break;
+      }
+    }
+    if (matchedAsset != null) {
+      try {
+        await previewPlayer.stop();
+        final dur = await previewPlayer.setAsset(
+          matchedAsset,
+          initialPosition: Duration.zero,
+        );
+        return await playPreviewAndWait(dur?.inMilliseconds);
+      } catch (_) {
+        // 预置资源加载异常时回退本地 Rust 实时合成
+      }
     }
 
     if (RustTtsBridge.isPreviewMode) {
-      return '当前处于静默预览模式（原生推理库未加载），暂无法试听。';
+      return s.t(
+        '当前处于静默预览模式（原生推理库未加载），暂无法试听。',
+        'Native TTS library is not loaded; preview is unavailable.',
+      );
     }
     if (RustTtsBridge.activeEngineKind != currentEngine.engineKey ||
         !RustTtsBridge.isLoaded) {
       if (currentModelDir == null) {
-        return '尚未下载 ${currentEngine.displayName} 模型，请先前往模型中心下载。';
+        return s.t(
+          '尚未下载 ${currentEngine.displayName} 模型，请先前往模型中心下载。',
+          '${currentEngine.displayName} is not downloaded yet. Please download it in Local Speech Models.',
+        );
       }
       await RustTtsBridge.switchEngine(
         engineKind: currentEngine.engineKey,
@@ -185,22 +301,27 @@ Future<void> showRoleVoiceSheet({
       }
     }
     if (wavBytes == null || wavBytes.isEmpty) {
-      return '试听音频生成为空，请检查模型文件是否完整。';
+      return s.t(
+        '试听音频生成为空，请检查模型文件是否完整。',
+        'Preview audio was empty. Check that model files are complete.',
+      );
     }
 
     await previewPlayer.stop();
+    final wavDurMs = TtsAudioLruCache.estimateWavDurationMs(wavBytes);
     final preferMem =
         Platform.isIOS || Platform.isAndroid || (Platform.isMacOS && kDebugMode);
     bool loadedInMemory = false;
+    Duration? loadedDur;
     if (preferMem) {
       try {
-        await previewPlayer.setAudioSource(
+        loadedDur = await previewPlayer.setAudioSource(
           MemoryWavAudioSource(wavBytes, tag: 'preview_${voice.voiceId}'),
           initialPosition: Duration.zero,
         );
         loadedInMemory = true;
       } catch (_) {
-        // 回退无 fsync 临时文件播放
+        // 回退临时文件播放
       }
     }
     if (!loadedInMemory) {
@@ -209,22 +330,22 @@ Future<void> showRoleVoiceSheet({
         p.join(tmpDir.path,
             'tts_voice_preview_${DateTime.now().microsecondsSinceEpoch}.wav'),
       );
-      await previewFile.writeAsBytes(wavBytes, flush: false);
+      await previewFile.writeAsBytes(wavBytes, flush: Platform.isWindows);
       if (lastPreviewFile != null && await lastPreviewFile!.exists()) {
-        await lastPreviewFile!.delete();
+        try {
+          await lastPreviewFile!.delete();
+        } catch (_) {}
       }
       lastPreviewFile = previewFile;
-      await previewPlayer.setFilePath(previewFile.path,
-          initialPosition: Duration.zero);
+      loadedDur = await previewPlayer.setFilePath(
+        previewFile.path,
+        initialPosition: Duration.zero,
+      );
     }
-    final done = previewPlayer.playerStateStream.firstWhere(
-      (ps) =>
-          ps.processingState == ProcessingState.completed ||
-          ps.processingState == ProcessingState.idle,
-    );
-    previewPlayer.play();
-    await done;
-    return null;
+    final expectedDurMs = (loadedDur != null && loadedDur.inMilliseconds > wavDurMs)
+        ? loadedDur.inMilliseconds
+        : wavDurMs;
+    return await playPreviewAndWait(expectedDurMs);
   }
 
   Future<void> previewVoice(
@@ -250,7 +371,7 @@ Future<void> showRoleVoiceSheet({
         setPanelState(() => previewError = err);
       }
     } catch (e) {
-      setPanelState(() => previewError = '试听失败：$e');
+      setPanelState(() => previewError = s.t('试听失败：$e', 'Preview failed: $e'));
     } finally {
       if (previewingKey == key) {
         setPanelState(() => previewingKey = null);
@@ -274,6 +395,7 @@ Future<void> showRoleVoiceSheet({
         existing: existing,
         initialName: initialName,
         accentColor: palette.accent,
+        s: s,
         onStopPreview: () async {
           await previewPlayer.stop();
           if (previewingKey != null) {
@@ -339,15 +461,21 @@ Future<void> showRoleVoiceSheet({
       context: ctx,
       builder: (dCtx) => StatefulBuilder(
         builder: (dCtx, setDialogState) => AlertDialog(
-          title: const Text('清空自定义角色'),
+          title: Text(s.t('清空自定义角色', 'Clear Custom Characters')),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 customCount > 0
-                    ? '将删除当前引擎下除「旁白」外的全部角色配置，确定继续吗？'
-                    : '当前引擎仅剩「旁白」，将清空 $otherLabel 下残留的 $otherEngineCustomCount 个自定义角色。',
+                    ? s.t(
+                        '将删除当前引擎下除「旁白」外的全部角色配置，确定继续吗？',
+                        'Remove all custom characters except Narrator for this engine?',
+                      )
+                    : s.t(
+                        '当前引擎仅剩「旁白」，将清空 $otherLabel 下残留的 $otherEngineCustomCount 个自定义角色。',
+                        'Clear $otherEngineCustomCount leftover custom characters under $otherLabel?',
+                      ),
               ),
               if (hasOther && customCount > 0) ...[
                 const SizedBox(height: 8),
@@ -358,7 +486,12 @@ Future<void> showRoleVoiceSheet({
                   value: clearOther,
                   onChanged: (val) =>
                       setDialogState(() => clearOther = val ?? false),
-                  title: Text('同时清空 $otherLabel 下的 $otherEngineCustomCount 个角色'),
+                  title: Text(
+                    s.t(
+                      '同时清空 $otherLabel 下的 $otherEngineCustomCount 个角色',
+                      'Also clear $otherEngineCustomCount characters under $otherLabel',
+                    ),
+                  ),
                 ),
               ],
             ],
@@ -366,7 +499,7 @@ Future<void> showRoleVoiceSheet({
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dCtx, false),
-              child: const Text('取消'),
+              child: Text(s.t('取消', 'Cancel')),
             ),
             FilledButton(
               style: FilledButton.styleFrom(
@@ -374,7 +507,7 @@ Future<void> showRoleVoiceSheet({
                 foregroundColor: colorScheme.onError,
               ),
               onPressed: () => Navigator.pop(dCtx, true),
-              child: const Text('清空'),
+              child: Text(s.t('清空', 'Clear')),
             ),
           ],
         ),
@@ -419,14 +552,17 @@ Future<void> showRoleVoiceSheet({
             child: Row(
               children: [
                 IconButton(
-                  tooltip: '返回角色列表',
+                  tooltip: s.t('返回角色列表', 'Back to Characters'),
                   icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 17),
                   onPressed: () =>
                       setPanelState(() => managingPronunciations = false),
                 ),
                 Expanded(
                   child: Text(
-                    '本书自定义读音（${pronunciations.length}）',
+                    s.t(
+                      '本书自定义读音（${pronunciations.length}）',
+                      'Custom Pronunciations (${pronunciations.length})',
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(ctx)
@@ -437,7 +573,7 @@ Future<void> showRoleVoiceSheet({
                 ),
                 if (showCloseButton)
                   IconButton(
-                    tooltip: '关闭',
+                    tooltip: s.t('关闭', 'Close'),
                     icon: const Icon(Icons.close_rounded, size: 18),
                     onPressed: () => Navigator.pop(ctx),
                   ),
@@ -450,7 +586,10 @@ Future<void> showRoleVoiceSheet({
               children: [
                 Expanded(
                   child: Text(
-                    '仅在朗读时替换对应字词，不影响原文显示；也可在阅读页长按词语点「读音」添加',
+                    s.t(
+                      '仅在朗读时替换对应字词，不影响原文显示；也可在阅读页长按词语点「读音」添加',
+                      'Replaces text only during TTS playback without changing displayed text.',
+                    ),
                     style: TextStyle(fontSize: 11.5, color: palette.secondaryText),
                   ),
                 ),
@@ -462,7 +601,7 @@ Future<void> showRoleVoiceSheet({
                     final saved = await showDialog<({String src, String rep})>(
                       context: ctx,
                       builder: (dCtx) => AlertDialog(
-                        title: const Text('新增读音修正'),
+                        title: Text(s.t('新增读音修正', 'Add Pronunciation Rule')),
                         content: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -571,6 +710,7 @@ Future<void> showRoleVoiceSheet({
     if (pickingRoleName != null) {
       final roleName = pickingRoleName!;
       final mapping = map[roleName]!;
+      final hasEnglishFilter = voicePool.any((v) => v.englishRecommended);
       final query = voiceSearch.trim().toLowerCase();
       final filteredVoices = voicePool.where((v) {
         if (query.isNotEmpty) {
@@ -585,6 +725,7 @@ Future<void> showRoleVoiceSheet({
           'female' => v.gender == 'female',
           'male' => v.gender == 'male',
           'en' => v.language == 'en',
+          'en_rec' => v.englishRecommended,
           _ => true,
         };
       }).toList();
@@ -597,7 +738,7 @@ Future<void> showRoleVoiceSheet({
             child: Row(
               children: [
                 IconButton(
-                  tooltip: '返回角色列表',
+                  tooltip: s.t('返回角色列表', 'Back to Characters'),
                   icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 17),
                   onPressed: () => setPanelState(() {
                     pickingRoleName = null;
@@ -608,7 +749,10 @@ Future<void> showRoleVoiceSheet({
                 ),
                 Expanded(
                   child: Text(
-                    '为「$roleName」选择音色（共 ${voicePool.length} 位）',
+                    s.t(
+                      '为「$roleName」选择音色（共 ${voicePool.length} 位）',
+                      'Choose Voice for "$roleName" (${voicePool.length})',
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(ctx)
@@ -619,7 +763,7 @@ Future<void> showRoleVoiceSheet({
                 ),
                 if (showCloseButton)
                   IconButton(
-                    tooltip: '关闭',
+                    tooltip: s.t('关闭', 'Close'),
                     icon: const Icon(Icons.close_rounded, size: 18),
                     onPressed: () => Navigator.pop(ctx),
                   ),
@@ -631,7 +775,10 @@ Future<void> showRoleVoiceSheet({
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: TextField(
                 decoration: InputDecoration(
-                  hintText: '搜索编号或名称（如 zf_042、zm_065、maple）',
+                  hintText: s.t(
+                    '搜索编号或名称（如 zf_042、zm_065、maple）',
+                    'Search ID or name (e.g. zf_042, zm_065, maple)',
+                  ),
                   prefixIcon: const Icon(Icons.search_rounded, size: 18),
                   isDense: true,
                   contentPadding:
@@ -655,12 +802,13 @@ Future<void> showRoleVoiceSheet({
               child: Row(
                 children: [
                   for (final entry in [
-                    if (voicePool.length > 12) ('recommended', '精选'),
-                    ('all', '全部'),
-                    ('favorite', '收藏 (${favoriteVoiceIds.length})'),
-                    ('female', '女声'),
-                    ('male', '男声'),
-                    if (voicePool.any((v) => v.language == 'en')) ('en', '英文'),
+                    if (voicePool.length > 12) ('recommended', s.t('精选', 'Featured')),
+                    ('all', s.t('全部', 'All')),
+                    ('favorite', s.t('收藏 (${favoriteVoiceIds.length})', 'Fav (${favoriteVoiceIds.length})')),
+                    ('female', s.t('女声', 'Female')),
+                    ('male', s.t('男声', 'Male')),
+                    if (hasEnglishFilter) ('en_rec', s.t('英文推荐', 'English')),
+                    if (voicePool.any((v) => v.language == 'en')) ('en', s.t('原生英文', 'Native EN')),
                   ]) ...[
                     ChoiceChip(
                       label: Text(entry.$2),
@@ -804,7 +952,10 @@ Future<void> showRoleVoiceSheet({
             children: [
               Expanded(
                 child: Text(
-                  '角色音色（${currentEngine.shortLabel}）',
+                  s.t(
+                    '角色音色（${currentEngine.shortLabel}）',
+                    'Voices (${currentEngine.shortLabel})',
+                  ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(ctx)
@@ -815,7 +966,7 @@ Future<void> showRoleVoiceSheet({
               ),
               if (showCloseButton)
                 IconButton(
-                  tooltip: '关闭',
+                  tooltip: s.t('关闭', 'Close'),
                   icon: const Icon(Icons.close_rounded, size: 18),
                   onPressed: () => Navigator.pop(ctx),
                 ),
@@ -847,8 +998,10 @@ Future<void> showRoleVoiceSheet({
                       : kokoroModelDir;
                   if (targetDir == null) {
                     setPanelState(() {
-                      previewError =
-                          '请先在「本地语音模型中心」下载 ${next.displayName} 模型后再切换。';
+                      previewError = s.t(
+                        '请先在「本地语音模型中心」下载 ${next.displayName} 模型后再切换。',
+                        'Download ${next.displayName} in Local Speech Models first.',
+                      );
                     });
                     return;
                   }
@@ -857,7 +1010,7 @@ Future<void> showRoleVoiceSheet({
                   final nextOtherCount =
                       await countOtherEngineCustomRoles(next);
                   final ok = await onSwitchEngine(next);
-                  if (!ok) return;
+                  if (!ok || !ctx.mounted) return;
                   setPanelState(() {
                     currentEngine = next;
                     currentModelDir = targetDir;
@@ -873,8 +1026,13 @@ Future<void> showRoleVoiceSheet({
           ),
         SwitchListTile(
           contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-          title: const Text('DSP 音质增强与响度平衡'),
-          subtitle: const Text('80Hz 高通 + RMS 响度均衡 + 舒适底噪 + 12ms 淡入淡出'),
+          title: Text(s.t('DSP 音质增强与响度平衡', 'DSP Enhancement & Loudness')),
+          subtitle: Text(
+            s.t(
+              '80Hz 高通 + 有声段 RMS 均衡 + 舒适底噪 + 软限幅',
+              '80Hz HPF + active RMS loudness + comfort noise + limiter',
+            ),
+          ),
           value: localDenoise,
           onChanged: (val) {
             setPanelState(() => localDenoise = val);
@@ -897,7 +1055,7 @@ Future<void> showRoleVoiceSheet({
               FilledButton.tonalIcon(
                 onPressed: () => openRoleEditorDialog(ctx, setPanelState),
                 icon: const Icon(Icons.person_add_alt_1_rounded, size: 17),
-                label: const Text('添加角色'),
+                label: Text(s.t('添加角色', 'Add Character')),
               ),
               const Spacer(),
               if (customCount > 0 || otherEngineCustomCount > 0)
@@ -907,7 +1065,11 @@ Future<void> showRoleVoiceSheet({
                   ),
                   onPressed: () => clearCustomRoles(ctx, setPanelState),
                   icon: const Icon(Icons.delete_sweep_outlined, size: 17),
-                  label: Text(customCount > 0 ? '清空角色' : '清空另一引擎'),
+                  label: Text(
+                    customCount > 0
+                        ? s.t('清空角色', 'Clear All')
+                        : s.t('清空另一引擎', 'Clear Other Engine'),
+                  ),
                 ),
             ],
           ),
@@ -925,7 +1087,10 @@ Future<void> showRoleVoiceSheet({
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '另一引擎（${otherEngineLabelFor(currentEngine)}）下仍有 $otherEngineCustomCount 个自定义角色，切引擎时会独立生效',
+                    s.t(
+                      '另一引擎（${otherEngineLabelFor(currentEngine)}）下仍有 $otherEngineCustomCount 个自定义角色，切引擎时会独立生效',
+                      '$otherEngineCustomCount custom characters exist under ${otherEngineLabelFor(currentEngine)} and apply separately',
+                    ),
                     style: TextStyle(
                       fontSize: 11.5,
                       color: palette.secondaryText,
@@ -950,8 +1115,14 @@ Future<void> showRoleVoiceSheet({
               Expanded(
                 child: Text(
                   customCount == 0
-                      ? '纯旁白模式 · 全书统一使用当前标准音色连续朗读'
-                      : '多角色模式 · 已配置 $customCount 个角色，其余台词回退旁白音色',
+                      ? s.t(
+                          '纯旁白模式 · 全书统一使用当前标准音色连续朗读',
+                          'Narrator-only mode · consistent voice across the whole book',
+                        )
+                      : s.t(
+                          '多角色模式 · 已配置 $customCount 个角色，其余台词回退旁白音色',
+                          'Multi-role mode · $customCount characters configured, fallback to Narrator',
+                        ),
                   style: TextStyle(
                     fontSize: 11.5,
                     color: palette.secondaryText,
@@ -974,13 +1145,14 @@ Future<void> showRoleVoiceSheet({
                   ),
                 ),
                 if (onOpenModelManager != null &&
-                    previewError!.contains('模型中心'))
+                    (previewError!.contains('模型中心') ||
+                        previewError!.contains('Local Speech Models')))
                   TextButton(
                     onPressed: () {
                       Navigator.pop(ctx);
                       onOpenModelManager();
                     },
-                    child: const Text('去下载'),
+                    child: Text(s.t('去下载', 'Download')),
                   ),
               ],
             ),
@@ -1001,10 +1173,14 @@ Future<void> showRoleVoiceSheet({
                       (v) => v.voiceId == mapping.voiceId,
                       orElse: () => voicePool.first,
                     );
-                    final genderTag =
-                        resolvedVoice.gender == 'female' ? '女声' : '男声';
+                    final genderTag = resolvedVoice.gender == 'female'
+                        ? s.t('女声', 'Female')
+                        : s.t('男声', 'Male');
                     final aliasText = mapping.aliases.isNotEmpty
-                        ? ' · 别名：${mapping.aliases.join('、')}'
+                        ? s.t(
+                            ' · 别名：${mapping.aliases.join('、')}',
+                            ' · Aliases: ${mapping.aliases.join(', ')}',
+                          )
                         : '';
                     final previewKey = 'role:$roleName';
                     final isPreviewing = previewingKey == previewKey;
@@ -1027,7 +1203,9 @@ Future<void> showRoleVoiceSheet({
                           ),
                         ),
                       ),
-                      title: Text(roleName),
+                      title: Text(
+                        isNarrator ? s.t('旁白', 'Narrator') : roleName,
+                      ),
                       subtitle: Text(
                         '$genderTag · ${resolvedVoice.label}$aliasText',
                         maxLines: 1,
@@ -1037,7 +1215,9 @@ Future<void> showRoleVoiceSheet({
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           IconButton(
-                            tooltip: isPreviewing ? '停止试听' : '试听该音色',
+                            tooltip: isPreviewing
+                                ? s.t('停止试听', 'Stop Preview')
+                                : s.t('试听该音色', 'Preview Voice'),
                             visualDensity: VisualDensity.compact,
                             icon: isPreviewing
                                 ? const SizedBox(
@@ -1052,7 +1232,7 @@ Future<void> showRoleVoiceSheet({
                                 roleName, resolvedVoice, setPanelState),
                           ),
                           IconButton(
-                            tooltip: '更换音色',
+                            tooltip: s.t('更换音色', 'Change Voice'),
                             visualDensity: VisualDensity.compact,
                             icon: const Icon(Icons.swap_horiz_rounded,
                                 size: 20),
@@ -1066,7 +1246,7 @@ Future<void> showRoleVoiceSheet({
                           ),
                           if (!isNarrator)
                             IconButton(
-                              tooltip: '删除角色',
+                              tooltip: s.t('删除角色', 'Delete Character'),
                               visualDensity: VisualDensity.compact,
                               icon: Icon(
                                 Icons.delete_outline_rounded,
@@ -1086,14 +1266,20 @@ Future<void> showRoleVoiceSheet({
                 const Divider(height: 1),
                 ExpansionTile(
                   title: Text(
-                    '本章疑似提及词（${candidateRoles.length}）',
+                    s.t(
+                      '本章疑似提及词（${candidateRoles.length}）',
+                      'Detected Names (${candidateRoles.length})',
+                    ),
                     style: TextStyle(
                       fontSize: 13,
                       color: palette.secondaryText,
                     ),
                   ),
                   subtitle: Text(
-                    '正则粗略提取，默认不自动加入；点击 + 可手动添加',
+                    s.t(
+                      '正则粗略提取，默认不自动加入；点击 + 可手动添加',
+                      'Extracted automatically; tap + to add as a character',
+                    ),
                     style: TextStyle(
                       fontSize: 11,
                       color: palette.secondaryText,
@@ -1219,6 +1405,7 @@ class _RoleEditorDialog extends StatefulWidget {
   final BookRoleMapping? existing;
   final String? initialName;
   final Color accentColor;
+  final AppStrings s;
   final Future<String?> Function(String roleName, KokoroVoiceOption voice)
       onPreviewVoice;
   final Future<void> Function() onStopPreview;
@@ -1227,6 +1414,7 @@ class _RoleEditorDialog extends StatefulWidget {
     required this.pool,
     this.favoriteIds = const {},
     required this.accentColor,
+    required this.s,
     required this.onPreviewVoice,
     required this.onStopPreview,
     this.existing,
@@ -1294,7 +1482,7 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
       }
     } catch (e) {
       if (nonce == _previewNonce && mounted) {
-        setState(() => _previewError = '试听失败：$e');
+        setState(() => _previewError = widget.s.t('试听失败：$e', 'Preview failed: $e'));
       }
     } finally {
       if (nonce == _previewNonce && mounted) {
@@ -1324,8 +1512,13 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
       orElse: () => widget.pool.first,
     );
 
+    final s = widget.s;
     return AlertDialog(
-      title: Text(widget.existing == null ? '添加小说角色' : '编辑角色'),
+      title: Text(
+        widget.existing == null
+            ? s.t('添加小说角色', 'Add Character')
+            : s.t('编辑角色', 'Edit Character'),
+      ),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
         child: SingleChildScrollView(
@@ -1336,33 +1529,33 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
               TextField(
                 controller: _nameCtrl,
                 autofocus: widget.existing == null && widget.initialName == null,
-                decoration: const InputDecoration(
-                  labelText: '角色名称',
-                  hintText: '例如：林墨、苏晴',
-                  border: OutlineInputBorder(),
+                decoration: InputDecoration(
+                  labelText: s.t('角色名称', 'Name'),
+                  hintText: s.t('例如：林墨、苏晴', 'e.g. Alice, Bob'),
+                  border: const OutlineInputBorder(),
                   isDense: true,
                 ),
               ),
               const SizedBox(height: 12),
               TextField(
                 controller: _aliasCtrl,
-                decoration: const InputDecoration(
-                  labelText: '别名（可选，逗号/顿号分隔）',
-                  hintText: '例如：林哥、小墨',
-                  border: OutlineInputBorder(),
+                decoration: InputDecoration(
+                  labelText: s.t('别名（可选，逗号/顿号分隔）', 'Aliases (optional, comma-separated)'),
+                  hintText: s.t('例如：林哥、小墨', 'e.g. Al, Bobby'),
+                  border: const OutlineInputBorder(),
                   isDense: true,
                 ),
               ),
               const SizedBox(height: 14),
-              const Text('音色性别',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              Text(s.t('音色性别', 'Voice Gender'),
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
               const SizedBox(height: 8),
               SizedBox(
                 width: double.infinity,
                 child: SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'male', label: Text('男声')),
-                    ButtonSegment(value: 'female', label: Text('女声')),
+                  segments: [
+                    ButtonSegment(value: 'male', label: Text(s.t('男声', 'Male'))),
+                    ButtonSegment(value: 'female', label: Text(s.t('女声', 'Female'))),
                   ],
                   selected: {_gender},
                   onSelectionChanged: (sel) {
@@ -1391,9 +1584,9 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
                       key: ValueKey('voice-$_gender'),
                       initialValue: _voiceId,
                       isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: '绑定音色',
-                        border: OutlineInputBorder(),
+                      decoration: InputDecoration(
+                        labelText: s.t('绑定音色', 'Voice'),
+                        border: const OutlineInputBorder(),
                         isDense: true,
                       ),
                       items: [
@@ -1437,7 +1630,11 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
                             size: 18,
                             color: widget.accentColor,
                           ),
-                    label: Text(_isPreviewing ? '停止' : '试听'),
+                    label: Text(
+                      _isPreviewing
+                          ? s.t('停止', 'Stop')
+                          : s.t('试听', 'Preview'),
+                    ),
                   ),
                 ],
               ),
@@ -1483,7 +1680,7 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
+          child: Text(s.t('取消', 'Cancel')),
         ),
         FilledButton(
           onPressed: () {
@@ -1500,7 +1697,7 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
               (name: name, aliases: aliases, voiceId: _voiceId),
             );
           },
-          child: const Text('保存'),
+          child: Text(s.t('保存', 'Save')),
         ),
       ],
     );

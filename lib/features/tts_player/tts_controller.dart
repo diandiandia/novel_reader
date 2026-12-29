@@ -493,12 +493,43 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   bool get _preferMemoryAudioSource =>
       Platform.isIOS || Platform.isAndroid || (Platform.isMacOS && kDebugMode);
 
-  /// 移动端（Android / iOS）上将 Kokoro 单句上限设在 55 字：
-  /// 配合 18~55 字短句合并，减少段间重起调次数，音调与语速更连贯且仍严控峰值内存。
-  int get _activeMaxSentenceChars =>
-      (Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11
-          ? 55
-          : RuleBasedRoleSplitter.maxSentenceChars;
+  /// 移动端 Kokoro 单句上限控制在 55 字；Windows Qwen3 收窄至 48 字，
+  /// 既避免超长句拖慢预取等待，又防止 40~48 字常规复句被拆出孤立短尾诱发笑声/叹气。
+  int get _activeMaxSentenceChars {
+    if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
+      return 55;
+    }
+    if (Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice) {
+      return 48;
+    }
+    return RuleBasedRoleSplitter.maxSentenceChars;
+  }
+
+  /// 合并过短碎句：
+  /// - Kokoro 全平台（< 18 字合并至 55 字），为时长预测器提供完整语境并减少切段
+  /// - Windows Qwen3（< 20 字合并至 48 字），减少孤立短句触发副语言笑声/喘息，保持韵律连贯
+  List<SpeechSegment> _normalizeQueueForEngine(
+    List<SpeechSegment> segments,
+    List<ParagraphNode> paragraphs,
+  ) {
+    if (state.engine == TtsEngineType.kokoroV11) {
+      return RuleBasedRoleSplitter.mergeShortSegments(
+        segments,
+        paragraphs,
+        minChars: 18,
+        maxMergedChars: 55,
+      );
+    }
+    if (Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice) {
+      return RuleBasedRoleSplitter.mergeShortSegments(
+        segments,
+        paragraphs,
+        minChars: 20,
+        maxMergedChars: 48,
+      );
+    }
+    return segments;
+  }
 
   /// 高低水位迟滞预缓冲预算：
   /// 攒满高水位后停止推理让大核深睡；高热时保持较宽水位（8s/20s）避免频繁唤醒，
@@ -606,6 +637,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     Future<void> Function()? onChapterCompleted,
   }) async {
     final nonce = ++_sessionNonce;
+    unawaited(RustTtsBridge.cancelSynthesis());
     _onChapterCompleted = onChapterCompleted;
     _currentBookTitle = bookTitle;
     _currentChapterTitle = chapterTitle;
@@ -661,21 +693,16 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     final knownNames = <String>{
       for (final r in _roleMap.values) ...[r.roleName, ...r.aliases],
     };
-    var builtQueue = RuleBasedRoleSplitter.splitChapter(
-      chapterIdx,
-      paragraphs,
-      knownRoles: knownNames,
-      splitDialogue: hasCustomRoles,
-      maxChars: _activeMaxSentenceChars,
-    );
-    if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
-      builtQueue = RuleBasedRoleSplitter.mergeShortSegments(
-        builtQueue,
+    final builtQueue = _normalizeQueueForEngine(
+      RuleBasedRoleSplitter.splitChapter(
+        chapterIdx,
         paragraphs,
-        minChars: 18,
-        maxMergedChars: 55,
-      );
-    }
+        knownRoles: knownNames,
+        splitDialogue: hasCustomRoles,
+        maxChars: _activeMaxSentenceChars,
+      ),
+      paragraphs,
+    );
     _queue = builtQueue;
     if (_queue.isEmpty) return;
 
@@ -702,10 +729,13 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     }
     if (_queueIndex < 0) _queueIndex = 0;
 
-    // 仅对 Kokoro 起播首句做短从句拆分以极致降低 TTFA；Qwen3 切片会增加 decode 开销并打断韵律
+    // 起播首句快速短切仅对 Kokoro 启用：Qwen3 在 10~24 字孤立短从句上易触发笑声/叹气并在首个逗号提前跳句
     if (state.engine == TtsEngineType.kokoroV11) {
-      final fastStart =
-          RuleBasedRoleSplitter.splitFirstForFastStart(_queue[_queueIndex]);
+      final fastStart = RuleBasedRoleSplitter.splitFirstForFastStart(
+        _queue[_queueIndex],
+        minChars: 14,
+        maxChars: 32,
+      );
       if (fastStart.length > 1) {
         _queue = [
           ..._queue.sublist(0, _queueIndex),
@@ -757,8 +787,13 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     final nextHasCustom = _hasCustomRoles;
     _prefetchVersion++;
     _prefetchCache.clear();
-    // 暂停期间改完角色音色后，强制续播时用新音色重合成当前句而非沿用旧缓冲
+    // 暂停期间改完角色音色后，必须先递增 _sessionNonce 再取消旧 completer 并重置加载态，
+    // 否则续播时启动的新 _playCurrent 会唤醒挂起的旧 _playCurrent（同 nonce！）触发误推进提前跳句。
     if (state.isPaused && state.activeBookId == bookId) {
+      _sessionNonce++;
+      unawaited(RustTtsBridge.cancelSynthesis());
+      _fallbackTimer?.cancel();
+      await _cancelPendingCompletion();
       _loadedSegIndex = null;
       _loadedNonce = null;
       await _resetGaplessPlaylist();
@@ -773,21 +808,16 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       final knownNames = <String>{
         for (final r in _roleMap.values) ...[r.roleName, ...r.aliases],
       };
-      var rebuilt = RuleBasedRoleSplitter.splitChapter(
-        _lastChapterIdx,
-        _lastParagraphs,
-        knownRoles: knownNames,
-        splitDialogue: nextHasCustom,
-        maxChars: _activeMaxSentenceChars,
-      );
-      if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
-        rebuilt = RuleBasedRoleSplitter.mergeShortSegments(
-          rebuilt,
+      final rebuilt = _normalizeQueueForEngine(
+        RuleBasedRoleSplitter.splitChapter(
+          _lastChapterIdx,
           _lastParagraphs,
-          minChars: 18,
-          maxMergedChars: 55,
-        );
-      }
+          knownRoles: knownNames,
+          splitDialogue: nextHasCustom,
+          maxChars: _activeMaxSentenceChars,
+        ),
+        _lastParagraphs,
+      );
       if (rebuilt.isNotEmpty) {
         _queue = rebuilt;
         if (anchor != null) {
@@ -910,7 +940,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     return fut;
   }
 
-  /// 串行向前缓冲（常规 2 句，设备处于 serious/critical 热压力时自动降为 1 句）
+  /// 串行向前缓冲（常规 2 句，Windows Qwen3 缓冲 3 句，设备高热负载时降为 1 句）
   void _prefetchNextIfIdle(
     int nextIdx,
     int nonce, {
@@ -918,7 +948,12 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     int? version,
   }) {
     final v = version ?? _prefetchVersion;
-    final left = remaining ?? (state.thermalState.isHighThermalLoad ? 1 : 2);
+    final defaultAhead =
+        Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice
+            ? 4
+            : 2;
+    final left =
+        remaining ?? (state.thermalState.isHighThermalLoad ? 1 : defaultAhead);
     if (left <= 0 || v != _prefetchVersion) return;
     if (nonce != _sessionNonce || !state.isPlaying || state.isSwitchingEngine) {
       return;
@@ -1081,6 +1116,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _loadedNonce = nonce;
 
     final startSeg = _queue[startIdx];
+    state = state.copyWith(currentSegment: startSeg);
     _audioHandler.updateNowPlaying(
       bookTitle: _currentBookTitle,
       chapterTitle: _currentChapterTitle,
@@ -1150,18 +1186,14 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     if (nonce != _sessionNonce || !state.isPlaying || _queueIndex >= _queue.length) return;
 
     final seg = _queue[_queueIndex];
-    _audioHandler.updateNowPlaying(
-      bookTitle: _currentBookTitle,
-      chapterTitle: _currentChapterTitle,
-      roleName: seg.roleName,
-      playing: true,
-    );
     Uint8List? wavBytes;
     try {
       wavBytes = await _ensureSegmentAudio(_queueIndex);
     } catch (e) {
       if (nonce != _sessionNonce || !state.isPlaying) return;
-      state = state.copyWith(lastError: '语音合成失败：$e');
+      if (!e.toString().contains('Synthesis cancelled')) {
+        state = state.copyWith(lastError: '语音合成失败：$e');
+      }
     }
     if (nonce != _sessionNonce || !state.isPlaying) return;
 
@@ -1187,7 +1219,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
         final tmpDir = await getTemporaryDirectory();
         wavPath = p.join(tmpDir.path, 'tts_seg_${nonce}_$playingIdx.wav');
-        await File(wavPath).writeAsBytes(wavBytes, flush: false);
+        await File(wavPath).writeAsBytes(wavBytes, flush: Platform.isWindows);
         _tempWavPaths.add(wavPath);
         if (nonce != _sessionNonce || !state.isPlaying) return;
         final duration = await _player.setFilePath(
@@ -1200,6 +1232,102 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         _loadedSegIndex = playingIdx;
         _loadedNonce = nonce;
 
+        final effectiveSpeed =
+            state.engine == TtsEngineType.qwen3CustomVoice ? state.speed : 1.0;
+        final isQwenWin =
+            Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice;
+        final wavDurMs = TtsAudioLruCache.estimateWavDurationMs(wavBytes);
+        final mediaDurMs =
+            (duration != null && duration.inMilliseconds > wavDurMs)
+                ? duration.inMilliseconds
+                : wavDurMs;
+        final expectedWallMs =
+            (mediaDurMs / effectiveSpeed.clamp(0.5, 3.0)).round().clamp(0, 60000);
+        // 严格防提前跳句与吞尾字：
+        // 1. 墙钟计时锚定到真实起播（首个 position > 0 或 playing 活跃态），消除 Windows libmpv
+        //    在 Qwen3 高 CPU 占用下打开 WASAPI 音频设备时的 200~600ms 启动偏差；
+        // 2. 进度达到 >= 96%（或无进度 tick 时墙钟 >= 100% 预计时长）才采信 completed；
+        // 3. 若 libmpv 提前报 completed，用剩余预计时长 + 450ms safetyTimer 兜底；
+        // 4. Windows 下保留 380ms（Qwen3）/ 220ms（Kokoro）排空缓冲后再 stop() 销毁 mpv 实例。
+        final minPosMs = (mediaDurMs * 0.96).round();
+        final drainMs = isQwenWin ? 380 : 220;
+        DateTime? playbackStartedAt;
+        final invokedPlayAt = DateTime.now();
+        bool playCalled = false;
+        Duration lastPos = Duration.zero;
+        Timer? drainTimer;
+        Timer? safetyTimer;
+        Timer? prefetchDelayTimer;
+        final posSub = _player.positionStream.listen((p) {
+          // 忽略 play() 尚未调用前残留的上一句 positionSubject 历史值
+          if (!playCalled) return;
+          final sinceCallMs =
+              DateTime.now().difference(invokedPlayAt).inMilliseconds;
+          if (p > Duration.zero && p.inMilliseconds <= sinceCallMs * 3 + 600) {
+            playbackStartedAt ??= DateTime.now();
+            if (p > lastPos) lastPos = p;
+          }
+        });
+
+        final completer = Completer<void>();
+        _completionCompleter = completer;
+        bool seenActive = false;
+        bool earlyCompleted = false;
+        void finishSegment() {
+          drainTimer?.cancel();
+          safetyTimer?.cancel();
+          if (!completer.isCompleted) {
+            completer.complete();
+          }
+        }
+
+        _completionSub = _player.playerStateStream.listen((ps) {
+          if (ps.processingState == ProcessingState.ready ||
+              ps.processingState == ProcessingState.buffering ||
+              ps.processingState == ProcessingState.loading) {
+            seenActive = true;
+            if (playCalled &&
+                ps.playing &&
+                ps.processingState == ProcessingState.ready) {
+              playbackStartedAt ??= DateTime.now();
+            }
+          } else if (ps.processingState == ProcessingState.completed &&
+              (seenActive || lastPos > Duration.zero)) {
+            final startAnchor = playbackStartedAt;
+            final elapsedMs = startAnchor != null
+                ? DateTime.now().difference(startAnchor).inMilliseconds
+                : 0;
+            final posFinished = lastPos.inMilliseconds >= minPosMs;
+            final wallGuardOk =
+                startAnchor != null && elapsedMs >= (expectedWallMs * 0.90).round();
+            final wallFinished =
+                startAnchor != null && elapsedMs >= expectedWallMs;
+            final playedEnough = mediaDurMs <= 400 ||
+                (lastPos > Duration.zero
+                    ? (wallGuardOk && (posFinished || elapsedMs >= expectedWallMs + 150))
+                    : wallFinished);
+            if (playedEnough) {
+              if (Platform.isWindows) {
+                drainTimer ??= Timer(
+                  Duration(milliseconds: drainMs),
+                  finishSegment,
+                );
+              } else {
+                finishSegment();
+              }
+            } else {
+              earlyCompleted = true;
+              final remainMs = (expectedWallMs - elapsedMs).clamp(120, 30000);
+              safetyTimer ??= Timer(
+                Duration(milliseconds: remainMs + 450),
+                finishSegment,
+              );
+            }
+          }
+        });
+
+        // 与实际起播严格同步更新当前高亮句与系统播控标题，避免 Qwen 合成等待期间提前跳到下一句
+        state = state.copyWith(currentSegment: seg);
         _audioHandler.updateNowPlaying(
           bookTitle: _currentBookTitle,
           chapterTitle: _currentChapterTitle,
@@ -1207,26 +1335,35 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
           playing: true,
           duration: duration,
         );
-
-        // 严格监听 ProcessingState.completed 推进下一句，避免依赖 play() Future 提前返回
-        final completer = Completer<void>();
-        _completionCompleter = completer;
-        bool seenActive = false;
-        _completionSub = _player.playerStateStream.listen((ps) {
-          if (ps.processingState == ProcessingState.ready ||
-              ps.processingState == ProcessingState.buffering ||
-              ps.processingState == ProcessingState.loading) {
-            seenActive = true;
-          } else if (ps.processingState == ProcessingState.completed &&
-              (seenActive || _player.position > Duration.zero)) {
-            if (!completer.isCompleted) completer.complete();
-          }
-        });
-
+        playCalled = true;
         unawaited(_player.play());
-        // 首句已开始播报后再触发下一句预取，避免抢占起播瞬间的 CPU 资源
-        _prefetchNextIfIdle(_queueIndex + 1, nonce);
-        await completer.future;
+        // Windows Qwen3 延迟 300ms 再启动下一句预取，让 libmpv/WASAPI 无争抢完成起播开流
+        if (isQwenWin) {
+          prefetchDelayTimer = Timer(const Duration(milliseconds: 300), () {
+            if (nonce == _sessionNonce && state.isPlaying && !completer.isCompleted) {
+              _prefetchNextIfIdle(_queueIndex + 1, nonce);
+            }
+          });
+        } else {
+          _prefetchNextIfIdle(_queueIndex + 1, nonce);
+        }
+        try {
+          await completer.future;
+        } finally {
+          prefetchDelayTimer?.cancel();
+          drainTimer?.cancel();
+          safetyTimer?.cancel();
+          await posSub.cancel();
+          if (kDebugMode && isQwenWin) {
+            final elapsed = playbackStartedAt != null
+                ? DateTime.now().difference(playbackStartedAt!).inMilliseconds
+                : 0;
+            debugPrint(
+              '[TTS-END] seg=#$playingIdx wav=${wavDurMs}ms dur=${mediaDurMs}ms '
+              'lastPos=${lastPos.inMilliseconds}ms elapsed=${elapsed}ms early=$earlyCompleted',
+            );
+          }
+        }
         await _cancelPendingCompletion();
         _deleteTempFile(wavPath);
 
@@ -1245,6 +1382,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       }
     } else {
       // 未编译 FRB 动态库时的平滑无声时序预览，确保 UI 与多角色高亮完整可测
+      state = state.copyWith(currentSegment: seg);
       final ms = ((seg.text.length / 5.0) * 1000 / state.speed).clamp(1200, 9000).round();
       _fallbackTimer?.cancel();
       _fallbackTimer = Timer(Duration(milliseconds: ms), () => _advance(nonce));
@@ -1256,7 +1394,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _prefetchCache.removeWhere((k, _) => k <= _queueIndex);
     if (_queueIndex + 1 < _queue.length) {
       _queueIndex++;
-      state = state.copyWith(currentSegment: _queue[_queueIndex]);
+      // 不在此处提前更新 currentSegment：待下一句合成并真正开始播放时再同步切换高亮，
+      // 彻底消除 Qwen3 合成等待期「显示已读下一句、声音仍是上一句」的错位。
       _playCurrent(nonce);
     } else if (!state.stopAfterCurrentChapter && _onChapterCompleted != null) {
       _onChapterCompleted!.call();
@@ -1408,7 +1547,11 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
             steps: 6,
           );
         }
-        _playCurrent(_sessionNonce);
+        // 先递增 _sessionNonce 再取消旧 completer，杜绝旧 _playCurrent 与新 _playCurrent 同 nonce 竞争跳句
+        final resumeNonce = ++_sessionNonce;
+        _fallbackTimer?.cancel();
+        unawaited(_cancelPendingCompletion());
+        _playCurrent(resumeNonce);
       }
     }
   }
@@ -1417,6 +1560,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     if (_queueIndex + 1 < _queue.length) {
       // 必须先递增 _sessionNonce 再取消 completer，避免旧 _playCurrent 被唤醒后误推进
       _sessionNonce++;
+      unawaited(RustTtsBridge.cancelSynthesis());
       _fallbackTimer?.cancel();
       _cancelPendingCompletion();
       unawaited(_resetGaplessPlaylist());
@@ -1432,6 +1576,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   void skipPrevious() {
     if (_queueIndex > 0) {
       _sessionNonce++;
+      unawaited(RustTtsBridge.cancelSynthesis());
       _fallbackTimer?.cancel();
       _cancelPendingCompletion();
       unawaited(_resetGaplessPlaylist());
@@ -1470,6 +1615,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
     // 必须同步递增 _sessionNonce，阻止 _cancelPendingCompletion() 唤醒旧 _playCurrent 误推进并重新拉起旧引擎预取
     final switchNonce = ++_sessionNonce;
+    unawaited(RustTtsBridge.cancelSynthesis());
     state = state.copyWith(isSwitchingEngine: true, clearError: true);
     _fallbackTimer?.cancel();
     _prefetchCache.clear();
@@ -1521,6 +1667,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       state = state.copyWith(engine: engine);
       if (targetBookId != null) {
         await reloadRoles(targetBookId);
+      } else {
+        _roleMap = {};
       }
       switched = true;
       return true;
@@ -1604,6 +1752,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   void stop() {
     // 先递增 _sessionNonce，阻止取消 completion 后旧 _playCurrent 误触发下一句
     _sessionNonce++;
+    unawaited(RustTtsBridge.cancelSynthesis());
     _fallbackTimer?.cancel();
     _cancelSleepTimersAndRestoreVolume();
     _cancelFade();

@@ -1,10 +1,13 @@
 import 'dart:io';
+import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'core/i18n/app_locale.dart';
 import 'core/platform/audio_handler.dart';
+import 'core/theme/reader_fonts.dart';
 import 'core/theme/reader_theme.dart';
 import 'features/bookshelf/bookshelf_page.dart';
 import 'features/tts_player/rust_tts_bridge.dart';
@@ -24,6 +27,13 @@ Future<void> _initRustBridge() async {
       if (File(bundledDylib).existsSync()) {
         extLib = ExternalLibrary.open(bundledDylib);
       }
+    } else if (Platform.isWindows) {
+      // Windows 打包产物从可执行文件同目录加载 Rust 动态库
+      final exeDir = p.dirname(Platform.resolvedExecutable);
+      final bundledDll = p.join(exeDir, 'novel_reader_core.dll');
+      if (File(bundledDll).existsSync()) {
+        extLib = ExternalLibrary.open(bundledDll);
+      }
     } else if (Platform.isIOS) {
       // iOS 使用静态链接（libnovel_reader_core.a）进 Runner 主可执行文件
       extLib = ExternalLibrary.process(iKnowHowToUseIt: true);
@@ -38,6 +48,9 @@ Future<void> _initRustBridge() async {
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Windows/Linux 端 just_audio 使用 media_kit（libmpv）后端；Android/iOS/macOS 保持原生后端
+  JustAudioMediaKit.ensureInitialized();
 
   // Windows 与 macOS 桌面端初始化 SQLite FFI
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -71,6 +84,18 @@ class _NovelReaderAppState extends ConsumerState<NovelReaderApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 预加载用户已导入的自定义阅读字体并同步刷新排版度量
+    ref.read(customFontProvider.notifier).ensureLoaded().then((_) {
+      if (!mounted) return;
+      final customState = ref.read(customFontProvider);
+      final currentFontId = ref.read(readerSettingsProvider).fontId;
+      if (currentFontId.startsWith('custom_') &&
+          !customState.fonts.any((f) => f.id == currentFontId)) {
+        ref.read(readerSettingsProvider.notifier).setFontId(ReaderFonts.systemFontId);
+      } else if (customState.fonts.isNotEmpty) {
+        ref.read(readerSettingsProvider.notifier).bumpFontRevision();
+      }
+    });
   }
 
   @override
@@ -93,10 +118,12 @@ class _NovelReaderAppState extends ConsumerState<NovelReaderApp>
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(readerSettingsProvider);
+    final s = ref.watch(appStringsProvider);
     final palette = settings.theme.palette;
 
     return MaterialApp(
-      title: '静阅 · Novel Reader',
+      title: s.appTitle,
+      locale: s.isEn ? const Locale('en') : const Locale('zh', 'CN'),
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,

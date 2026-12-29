@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import '../../../core/models/book_models.dart';
+import '../../../core/theme/reader_fonts.dart';
 import '../../../core/theme/reader_theme.dart';
 
 class PageParagraphSlice {
@@ -69,8 +70,11 @@ class PaginationEngine {
     final sliceVPad = sliceVerticalPadding * 2;
     final usableHeight = (columnSize.height - _heightSafetySlack).clamp(40.0, double.infinity);
 
+    final fontSpec = ReaderFonts.resolve(settings.fontId);
     TextStyle styleFor(bool isHeading) {
       return TextStyle(
+        fontFamily: fontSpec.family,
+        fontFamilyFallback: fontSpec.fallback,
         fontSize: isHeading ? settings.fontSize * 1.35 : settings.fontSize,
         fontWeight: isHeading ? FontWeight.w600 : FontWeight.w400,
         height: isHeading ? 1.45 : settings.lineHeight,
