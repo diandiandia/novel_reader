@@ -492,21 +492,21 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   bool get _preferMemoryAudioSource =>
       Platform.isIOS || Platform.isAndroid || (Platform.isMacOS && kDebugMode);
 
-  /// 移动端 Kokoro 单句上限控制在 56 字；Windows Qwen3（CPU RTF ≈ 1.35）收窄至 38 字，
-  /// 避免「短句后紧跟 70~80 字长句」造成十几秒的句间干等。
+  /// 移动端 Kokoro 单句上限控制在 56 字；Windows Qwen3 收窄至 48 字，
+  /// 既避免超长句拖慢预取等待，又防止 40~48 字常规复句被拆出孤立短尾诱发笑声/叹气。
   int get _activeMaxSentenceChars {
     if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
       return 56;
     }
     if (Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice) {
-      return 38;
+      return 48;
     }
     return RuleBasedRoleSplitter.maxSentenceChars;
   }
 
   /// 合并过短碎句：
   /// - Kokoro 全平台（< 18 字合并至 52 字），为时长预测器提供完整语境并减少切段
-  /// - Windows Qwen3（< 14 字合并至 38 字），使各句时长均衡、降低句间断流等待
+  /// - Windows Qwen3（< 20 字合并至 48 字），减少孤立短句触发副语言笑声/喘息，保持韵律连贯
   List<SpeechSegment> _normalizeQueueForEngine(
     List<SpeechSegment> segments,
     List<ParagraphNode> paragraphs,
@@ -523,8 +523,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       return RuleBasedRoleSplitter.mergeShortSegments(
         segments,
         paragraphs,
-        minChars: 14,
-        maxMergedChars: 38,
+        minChars: 20,
+        maxMergedChars: 48,
       );
     }
     return segments;
@@ -711,17 +711,12 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     }
     if (_queueIndex < 0) _queueIndex = 0;
 
-    // 起播首句快速短切：Kokoro 全端启用；Windows 端 Qwen3 在首句超过 32 字时拆出首个短从句以大幅降低首音延迟
-    final shouldFastSplit = state.engine == TtsEngineType.kokoroV11 ||
-        (Platform.isWindows &&
-            state.engine == TtsEngineType.qwen3CustomVoice &&
-            _queue[_queueIndex].text.length > 32);
-    if (shouldFastSplit) {
-      final isQwen = state.engine == TtsEngineType.qwen3CustomVoice;
+    // 起播首句快速短切仅对 Kokoro 启用：Qwen3 在 10~24 字孤立短从句上易触发笑声/叹气并在首个逗号提前跳句
+    if (state.engine == TtsEngineType.kokoroV11) {
       final fastStart = RuleBasedRoleSplitter.splitFirstForFastStart(
         _queue[_queueIndex],
-        minChars: isQwen ? 10 : 14,
-        maxChars: isQwen ? 24 : 32,
+        minChars: 14,
+        maxChars: 32,
       );
       if (fastStart.length > 1) {
         _queue = [
@@ -758,8 +753,13 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     final nextHasCustom = _hasCustomRoles;
     _prefetchVersion++;
     _prefetchCache.clear();
-    // 暂停期间改完角色音色后，强制续播时用新音色重合成当前句而非沿用旧缓冲
+    // 暂停期间改完角色音色后，必须先递增 _sessionNonce 再取消旧 completer 并重置加载态，
+    // 否则续播时启动的新 _playCurrent 会唤醒挂起的旧 _playCurrent（同 nonce！）触发误推进提前跳句。
     if (state.isPaused && state.activeBookId == bookId) {
+      _sessionNonce++;
+      unawaited(RustTtsBridge.cancelSynthesis());
+      _fallbackTimer?.cancel();
+      await _cancelPendingCompletion();
       _loadedSegIndex = null;
       _loadedNonce = null;
       await _resetGaplessPlaylist();
@@ -1205,15 +1205,21 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         final minPosMs = (mediaDurMs * 0.96).round();
         final drainMs = isQwenWin ? 380 : 220;
         DateTime? playbackStartedAt;
+        final invokedPlayAt = DateTime.now();
+        bool playCalled = false;
         Duration lastPos = Duration.zero;
         Timer? drainTimer;
         Timer? safetyTimer;
         Timer? prefetchDelayTimer;
         final posSub = _player.positionStream.listen((p) {
-          if (p > Duration.zero) {
+          // 忽略 play() 尚未调用前残留的上一句 positionSubject 历史值
+          if (!playCalled) return;
+          final sinceCallMs =
+              DateTime.now().difference(invokedPlayAt).inMilliseconds;
+          if (p > Duration.zero && p.inMilliseconds <= sinceCallMs * 3 + 600) {
             playbackStartedAt ??= DateTime.now();
+            if (p > lastPos) lastPos = p;
           }
-          if (p > lastPos) lastPos = p;
         });
 
         final completer = Completer<void>();
@@ -1233,7 +1239,9 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
               ps.processingState == ProcessingState.buffering ||
               ps.processingState == ProcessingState.loading) {
             seenActive = true;
-            if (ps.playing && ps.processingState == ProcessingState.ready) {
+            if (playCalled &&
+                ps.playing &&
+                ps.processingState == ProcessingState.ready) {
               playbackStartedAt ??= DateTime.now();
             }
           } else if (ps.processingState == ProcessingState.completed &&
@@ -1243,11 +1251,13 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
                 ? DateTime.now().difference(startAnchor).inMilliseconds
                 : 0;
             final posFinished = lastPos.inMilliseconds >= minPosMs;
+            final wallGuardOk =
+                startAnchor != null && elapsedMs >= (expectedWallMs * 0.90).round();
             final wallFinished =
                 startAnchor != null && elapsedMs >= expectedWallMs;
             final playedEnough = mediaDurMs <= 400 ||
                 (lastPos > Duration.zero
-                    ? (posFinished || elapsedMs >= expectedWallMs + 150)
+                    ? (wallGuardOk && (posFinished || elapsedMs >= expectedWallMs + 150))
                     : wallFinished);
             if (playedEnough) {
               if (Platform.isWindows) {
@@ -1278,6 +1288,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
           playing: true,
           duration: duration,
         );
+        playCalled = true;
         unawaited(_player.play());
         // Windows Qwen3 延迟 300ms 再启动下一句预取，让 libmpv/WASAPI 无争抢完成起播开流
         if (isQwenWin) {
@@ -1393,7 +1404,11 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
           unawaited(_fillGaplessBuffer(_sessionNonce));
         }
       } else {
-        _playCurrent(_sessionNonce);
+        // 先递增 _sessionNonce 再取消旧 completer，杜绝旧 _playCurrent 与新 _playCurrent 同 nonce 竞争跳句
+        final resumeNonce = ++_sessionNonce;
+        _fallbackTimer?.cancel();
+        unawaited(_cancelPendingCompletion());
+        _playCurrent(resumeNonce);
       }
     }
   }
