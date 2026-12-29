@@ -1,48 +1,83 @@
-# 四端构建与验收清单（Android / iOS / Windows / macOS）
+# 四端构建与验收清单（Android / iOS / macOS / Windows）
 
-## 1. 初始化工程与生成 Rust FFI 绑定
+## 1. 初始化与基础检查
 
 ```bash
-flutter create . --platforms=android,ios,windows,macos
 flutter pub get
-dart run flutter_launcher_icons
-flutter_rust_bridge_codegen generate
+dart run flutter_launcher_icons          # 仅在更换应用图标后执行
+flutter_rust_bridge_codegen generate     # 仅在修改 rust/src/api/ 契约后执行
+cd rust && cargo test --no-default-features
+flutter analyze && flutter test
 ```
 
-## 2. 按平台开启 Rust 本地推理特性
+## 2. 按平台构建 Rust 与原生推理库
 
-- **Android / iOS（仅 Kokoro 1.1）**：
-  - 在 `rust/Cargo.toml` 中启用 `sherpa-kokoro` 特性（`default = ["sherpa-kokoro"]`）。
-  - 移动端默认在模型中心按需下载 `kokoro-multi-lang-v1_1-fp32`（约 348MB）。
-  - iOS 交叉编译前置：
-    ```bash
-    sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-    rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-    ./scripts/build_ios_rust.sh
-    ```
-    另需准备对应平台的 `sherpa-onnx` / `onnxruntime` iOS 静态库或 XCFramework 并在 Xcode 中链接。
-- **Windows / macOS（Kokoro 1.1 FP32 + Qwen3-TTS 0.6B CustomVoice 双引擎已就绪）**：
-  - macOS Apple Silicon 构建命令：`cd rust && cargo build --release --features "sherpa-kokoro,desktop-qwen3"`（自动启用 **Candle Metal + Accelerate** GPU 加速）。
-  - macOS 构建阶段已接入 `Embed Rust Libraries`（调用 `scripts/build_macos_rust.sh`），自动拷贝并签名 `libonnxruntime.1.17.1.dylib`、`libsherpa-onnx-c-api.dylib`、`libnovel_reader_core.dylib` 至 `.app/Contents/Frameworks/` 并修正 `@rpath`。
-  - **实测参考**：macOS Apple Silicon 上 4 线程 `FP32` 实测 `RTF = 0.239`（快于实时 4 倍以上）。
+### Android（`arm64-v8a`，仅 Kokoro 1.1 FP32）
+- 预置优化运行时（已缓存在 `android/third_party/sherpa_ort129/arm64-v8a/`，若需重建执行）：
+  ```bash
+  ./scripts/build_android_sherpa_ort129.sh   # ORT 1.29.0 (KleidiAI + 16KB 页对齐) + allow_spinning=0
+  ```
+- 交叉编译 `libnovel_reader_core.so` 并同步 3 个 `.so` 到 `android/app/src/main/jniLibs/arm64-v8a/`：
+  ```bash
+  ./scripts/build_android_rust.sh
+  ```
+- 打包 Release APK（默认启用 `abiFilters += "arm64-v8a"`，如遇 Maven/Google TLS 断开可追加阿里云镜像 `--init-script`）：
+  ```bash
+  cd android && ./gradlew assembleRelease -Ptarget-platform=android-arm64 -Ptarget=lib/main.dart
+  ```
+  产物：`build/app/outputs/flutter-apk/app-release.apk`（约 `62 MB`）。
 
-## 3. 各端必备系统权限配置
+### iOS（`arm64` 真机 / `arm64-sim` 模拟器，仅 Kokoro 1.1 FP32）
+- 前置：`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` 且安装 `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`。
+- 预置优化运行时（已缓存在 `ios/third_party/sherpa_ort129/`，若需重建执行）：
+  ```bash
+  ./scripts/build_ios_sherpa_ort129.sh       # ORT 1.29.0 静态库 + allow_spinning=0
+  ```
+- 生成 `ios/Frameworks/NovelReaderCore.xcframework`（自动同步 `ORT 1.29.0` 静态库并触发 `sherpa-rs-sys` 重新打包）：
+  ```bash
+  ./scripts/build_ios_rust.sh
+  ```
+- 真机签名编译与安装（`project.pbxproj` 已配置 `DEVELOPMENT_TEAM = 52N6LZJCTY`、`com.zhangyuchao.novelReader`）：
+  ```bash
+  flutter build ios --config-only --release --no-codesign
+  cd ios && xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+    -destination "id=<DEVICE_UDID>" -allowProvisioningUpdates build
+  ```
+  > 关键校验：`nm -gU Runner.app/Runner | grep -E '_frb_get_rust_content_hash|_SherpaOnnxCreateOfflineTts'` 必须非空。
 
-- **iOS (`ios/Runner/Info.plist`)**：
-  - 已配置 `UIBackgroundModes` 包含 `audio`（保证锁屏连续朗读不被挂起）、`CFBundleDisplayName`、`UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`。
-  - 已将 `SystemDictionaryPlugin.swift` 接入 `ios/Runner/` 并在 `AppDelegate.swift` 的 `didInitializeImplicitFlutterEngine` 中注册（兼容 `SceneDelegate`）。
-  - 已生成去透明通道的 19 张 iOS `AppIcon.appiconset`。
-- **Android (`android/app/src/main/AndroidManifest.xml`)**：
-  - 按 `audio_service` 文档声明 `FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`，并将 `MainActivity` 继承 `AudioServiceActivity`。
-  - 注册 `native_bridges/android/SystemDictionaryPlugin.kt`。
-- **macOS (`macos/Runner/*.entitlements`)**：
-  - 已开启 `com.apple.security.network.client` 与 `com.apple.security.files.user-selected.read-only`。
-  - 已将 `SystemDictionaryPlugin.swift` 接入 `macos/Runner/` 并在 `MainFlutterWindow.swift` 中注册，同时设置默认窗口尺寸（`1080×740`）、最小尺寸（`460×560`）与中文标题。
+### macOS（Kokoro 1.1 FP32 + Qwen3-TTS 0.6B CustomVoice 双引擎）
+- 必须先编好带双特性的 Release dylib，再运行 `flutter build macos`（`scripts/build_macos_rust.sh` 在 Xcode 阶段拷贝并签名 3 个 dylib）：
+  ```bash
+  mkdir -p rust/target/release/deps
+  (cd rust && cargo build --release --features "sherpa-kokoro,desktop-qwen3")
+  flutter build macos --debug    # Debug 使用零落盘内存流；Release 自动回退临时 WAV
+  ```
+  > 勿在 `macos/Runner/Release.entitlements` 添加 `com.apple.security.network.server`。
+
+### Windows（Kokoro 1.1 FP32 + Qwen3-TTS 0.6B CustomVoice）
+- 暂未在本机实测构建；编译时启用 `sherpa-kokoro,desktop-qwen3` 并将动态库拷贝至可执行文件同目录。
+
+## 3. 各端必备系统配置
+
+- **iOS (`ios/Runner/`)**：
+  - `Info.plist`：`UIBackgroundModes: [audio]`、`NSAppTransportSecurity.NSAllowsLocalNetworking = true`、`UIFileSharingEnabled = true`、`LSSupportsOpeningDocumentsInPlace = true`。
+  - `project.pbxproj`：必须保留 `STRIP_STYLE = "non-global"` 与 `DEAD_CODE_STRIPPING = NO`（否则 Release 会剥离 `_frb_*` 导致无声预览模式）。
+  - `AppDelegate.swift`（`didInitializeImplicitFlutterEngine`）：已注册 `SystemDictionaryPlugin`、`ThermalStatePlugin`、`KeepScreenOnPlugin`、`com.novelreader/storage`（`isExcludedFromBackup = true` 排除 `Documents/models/` 的 iCloud 备份）。
+  - `rust/build.rs`：iOS 自动链接 `UIKit` 与 `Network` 框架（`ORT 1.29.0` 所需）。
+- **Android (`android/app/src/main/`)**：
+  - `AndroidManifest.xml`：应用名 `静阅`，声明 `INTERNET`、`WAKE_LOCK`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`AudioService`、`MediaButtonReceiver` 与 `network_security_config.xml`（仅允许 `localhost`/`127.0.0.1` 明文流）。
+  - `MainActivity.kt`：继承 `AudioServiceActivity`，注册 `SystemDictionaryPlugin` 与 `KeepScreenOnPlugin`。
+  - `android/build.gradle.kts`：将 `compileSdk < 36` 的插件子工程自动抬升至 `36`（兼容 `:file_picker` 8.1.7）。
+- **macOS (`macos/Runner/`)**：
+  - `MainFlutterWindow.swift`：已注册 `SystemDictionaryPlugin`、`ThermalStatePlugin`、`KeepScreenOnPlugin`（IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep`）。
+  - `*.entitlements`：已开启 `com.apple.security.network.client` 与 `com.apple.security.files.user-selected.read-only`。
 
 ## 4. 关键验收测试项
 
-1. **大文件与编码**：导入 20MB GBK/GB18030 TXT 与带插图 EPUB，确认章节秒开、无乱码、插图正常分页并可点击缩放。
-2. **底噪与音质调优**：在阅读器底栏「角色配置」抽屉中切换 DSP 降噪开关并试听各角色音色，确认 `kokoro-multi-lang-v1_1-fp32` 播放清晰无爆音。
-3. **桌面端双引擎切换**：在模型中心下载 `Qwen3-TTS 0.6B CustomVoice`（官方 Safetensors 权重约 2.5GB）后，于阅读器底栏「角色配置」抽屉顶部切换 `Kokoro 1.1 FP32 ↔ Qwen3 0.6B`，验证旧模型权重自动释放、Metal 加速加载与对应角色音色正常试听朗读。
-4. **iOS 锁屏长时稳定性**：切换 `xcode-select` 至 `Xcode.app` 并接入 iOS Rust/sherpa-onnx XCFramework 后，开启 Kokoro 1.1 连续锁屏播放 ≥ 60 分钟，确认锁屏切句/暂停响应正常且无 OOM 闪退。
-5. **交互与防溢出回归**：验证开书默认纯净阅读模式、4s 无操作工具栏自动隐藏、宽屏左侧滑出目录/窄屏底部居中目录、朗读悬浮菜单 4.5s 自动收起为右侧可拖动悬浮球，以及多字号/多视口下无底部 `RenderFlex` 溢出。
+1. **大文件与编码**：导入 20MB GBK/UTF-8 TXT 与带插图 EPUB，确认章节秒开、无乱码、插图正常分页并可点击缩放。
+2. **无缝播放、倍速与音质**：开启 Kokoro 1.1 FP32 连续听书，确认句间无缝衔接、无 `！`/`:` 英文怪声、轻声字不吞字、切换 `0.7x–2.0x` 倍速即时生效且零重合成。
+3. **纯旁白与多角色切换**：无自定义角色时全文统一单音色；有自定义角色时仅按配置替换；打开「角色配置」自动暂停、关闭自动续播。
+4. **桌面端双引擎切换**：在 macOS 下载 `Qwen3-TTS 0.6B CustomVoice`（官方 Safetensors ~2.49 GB）后，切换 `Kokoro 1.1 FP32 ↔ Qwen3 0.6B`，确认旧权重释放、Metal 加速加载及确定性音色。
+5. **窄屏弹层与主题一致性**：验证窄屏删除书签/划线/笔记立即消失；切换主题时底栏、排版面板、弹窗、`PopupMenu`、`SnackBar`（下载提示条）全量同步变色。
+6. **阅读常亮、搜索与后台稳定**：默认 `5 分钟` 无操作后释放常亮；朗读中全书/本章搜索不卡顿、空格不误暂停；模拟内存压力/锁屏后台播放不触发 `AnyhowException` 中断；停止听书后系统音乐焦点正常归还。
+7. **真机性能验收**：iOS 可拉取 `Documents/tts_perf.log` 检查 RTF 与 `thermalState`；Android 可通过 `logcat` `[TTS]` 与 `top -H` 确认 `NI=4` 与 `10s/24s` 迟滞休眠周期。

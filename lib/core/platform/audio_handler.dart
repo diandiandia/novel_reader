@@ -12,27 +12,32 @@ class ReaderAudioHandler extends BaseAudioHandler {
   void Function()? onSkipPrev;
   void Function()? onTogglePlayPause;
   void Function()? onInterruptPause;
+  void Function()? onInterruptResume;
 
   bool _sessionConfigured = false;
   StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
   StreamSubscription<void>? _noisySub;
 
   Future<void> configureAudioSession() async {
-    if (_sessionConfigured) return;
     try {
       final session = await AudioSession.instance;
-      await session.configure(const AudioSessionConfiguration.speech());
-      _interruptionSub?.cancel();
-      _interruptionSub = session.interruptionEventStream.listen((event) {
-        if (event.begin) {
+      if (!_sessionConfigured) {
+        await session.configure(const AudioSessionConfiguration.speech());
+        _interruptionSub?.cancel();
+        _interruptionSub = session.interruptionEventStream.listen((event) {
+          if (event.begin) {
+            onInterruptPause?.call();
+          } else if (event.type == AudioInterruptionType.pause) {
+            onInterruptResume?.call();
+          }
+        });
+        _noisySub?.cancel();
+        _noisySub = session.becomingNoisyEventStream.listen((_) {
           onInterruptPause?.call();
-        }
-      });
-      _noisySub?.cancel();
-      _noisySub = session.becomingNoisyEventStream.listen((_) {
-        onInterruptPause?.call();
-      });
-      _sessionConfigured = true;
+        });
+        _sessionConfigured = true;
+      }
+      await session.setActive(true);
     } catch (_) {
       // 无音频硬件或测试环境忽略会话初始化异常
     }
@@ -87,6 +92,16 @@ class ReaderAudioHandler extends BaseAudioHandler {
   @override
   Future<void> stop() async {
     await player.stop();
+    try {
+      final session = await AudioSession.instance;
+      await session.setActive(
+        false,
+        avAudioSessionSetActiveOptions:
+            AVAudioSessionSetActiveOptions.notifyOthersOnDeactivation,
+      );
+    } catch (_) {
+      // 无音频硬件或测试环境忽略会话释放异常
+    }
     playbackState.add(playbackState.value.copyWith(
       playing: false,
       processingState: AudioProcessingState.idle,

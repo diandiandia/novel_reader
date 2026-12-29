@@ -1,6 +1,22 @@
 use std::f32::consts::PI;
 
-/// Kokoro 音频后处理配置（抑制低频底噪、消除切片拼接爆音、峰值归一化）
+impl Default for DspConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 24_000,
+            highpass_cutoff_hz: 80.0,
+            fade_ms: 12.0,
+            // 仅压制极低底噪（约 -56 dBFS，最大衰减约 -5 dB），避免切掉轻声字/清辅音导致断字感
+            noise_gate_threshold: 0.0015,
+            noise_gate_attenuation: 0.55,
+            target_peak: 0.92,
+            rms_target: 0.085,
+            max_gain: 3.0,
+        }
+    }
+}
+
+/// Kokoro 音频后处理配置（抑制低频底噪、响度一致性平衡、消除切片拼接爆音、峰值限幅）
 #[derive(Debug, Clone, Copy)]
 pub struct DspConfig {
     pub sample_rate: u32,
@@ -9,19 +25,10 @@ pub struct DspConfig {
     pub noise_gate_threshold: f32,
     pub noise_gate_attenuation: f32,
     pub target_peak: f32,
-}
-
-impl Default for DspConfig {
-    fn default() -> Self {
-        Self {
-            sample_rate: 24_000,
-            highpass_cutoff_hz: 80.0,
-            fade_ms: 15.0,
-            noise_gate_threshold: 0.008, // 约 -42 dBFS
-            noise_gate_attenuation: 0.15,
-            target_peak: 0.92,
-        }
-    }
+    /// 目标有效语音 RMS（约 -21.4 dBFS），让短叹词与长叙述句响度保持平稳一致
+    pub rms_target: f32,
+    /// 最大正向增益倍数，防止极安静句子过度拉升底噪
+    pub max_gain: f32,
 }
 
 /// 对 24kHz 单声道 Float32 PCM 执行完整后处理管线
@@ -31,8 +38,76 @@ pub fn process_pcm(samples: &mut [f32], cfg: DspConfig) {
     }
     apply_highpass_filter(samples, cfg.sample_rate as f32, cfg.highpass_cutoff_hz);
     apply_soft_noise_gate(samples, cfg.noise_gate_threshold, cfg.noise_gate_attenuation);
+    apply_rms_normalize(samples, cfg.rms_target, cfg.max_gain, cfg.target_peak);
     apply_peak_normalize(samples, cfg.target_peak);
     apply_cosine_fade(samples, cfg.sample_rate, cfg.fade_ms);
+}
+
+/// 轻量有效响度归一化（近似 LUFS 平滑）+ 软拐点限幅：
+/// 仅对非静音活跃样本计算 RMS，确保短感叹与长叙述听感响度一致且绝不削波。
+pub fn apply_rms_normalize(
+    samples: &mut [f32],
+    target_rms: f32,
+    max_gain: f32,
+    ceiling: f32,
+) {
+    if samples.is_empty() || target_rms <= 0.0 {
+        return;
+    }
+    const ACTIVE_THRESH: f32 = 0.005;
+    let mut sum_sq = 0.0f64;
+    let mut active_count = 0usize;
+    for &s in samples.iter() {
+        if s.abs() >= ACTIVE_THRESH {
+            sum_sq += (s as f64) * (s as f64);
+            active_count += 1;
+        }
+    }
+    if active_count < 32 {
+        return;
+    }
+    let active_rms = (sum_sq / active_count as f64).sqrt() as f32;
+    if active_rms < 0.004 {
+        return;
+    }
+    let gain = (target_rms / active_rms).clamp(0.15, max_gain);
+    let knee = (ceiling * 0.90).max(0.5);
+    let headroom = (ceiling - knee).max(0.05);
+    for s in samples.iter_mut() {
+        let boosted = *s * gain;
+        let abs_v = boosted.abs();
+        *s = if abs_v <= knee {
+            boosted
+        } else {
+            let excess = (abs_v - knee) / headroom;
+            let limited = knee + headroom * excess.tanh();
+            limited.copysign(boosted)
+        };
+    }
+}
+
+/// 生成极低电平确定性舒适噪声（约 -65 dBFS 轻度低通，类似真实录音室空气底噪），
+/// 替代句间纯数字零切断，让呼吸留白过渡更自然。
+pub fn generate_comfort_noise(len: usize, amplitude: f32, seed: u64) -> Vec<f32> {
+    if len == 0 || amplitude <= 0.0 {
+        return vec![0.0; len];
+    }
+    let mut state = seed.max(0x9E37_79B9_7F4A_7C15);
+    let mut lp = 0.0f32;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        // 映射到 [-1, 1]
+        let white = ((r >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+        // 一阶低通柔化高频沙沙声，得到温和的空气底噪
+        lp = lp * 0.85 + white * 0.15;
+        out.push(lp * amplitude);
+    }
+    out
 }
 
 /// 一阶 RC 高通滤波器：滤除直流偏置与 80Hz 以下低频底噪
@@ -267,12 +342,173 @@ pub fn sanitize_tts_text(raw: &str) -> String {
     }
 }
 
-/// 多子片拼接时根据句末标点插入自然气口停顿（毫秒），避免硬拼接显得仓促突兀
+/// 多子片拼接时根据句末标点插入自然呼吸停顿（毫秒），避免硬拼接显得仓促突兀
 pub fn pause_ms_after_chunk(chunk_text: &str) -> u32 {
     match chunk_text.trim_end().chars().last() {
-        Some('。' | '！' | '？' | '；' | '…' | '!' | '?' | ';') => 130,
+        Some('。' | '！' | '？' | '!' | '?') => 240,
+        Some('；' | ';') => 190,
+        Some('…') => 320,
+        Some('，' | '、' | '：' | ',' | ':') => 120,
+        _ => 70,
+    }
+}
+
+/// 根据原始句尾标点估算额外呼吸留白（配合 `trim_edge_silence` 的 85ms 余音形成自然层次）
+pub fn trailing_breath_ms(raw_text: &str) -> u32 {
+    let trimmed = raw_text
+        .trim_end()
+        .trim_end_matches(['”', '’', '」', '』', '"', '\'']);
+    if trimmed.ends_with("……") || trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return 300;
+    }
+    match trimmed.chars().last() {
+        Some('。' | '！' | '？' | '!' | '?') => 180,
+        Some('；' | ';') => 140,
         Some('，' | '、' | '：' | ',' | ':') => 75,
-        _ => 50,
+        _ => 40,
+    }
+}
+
+/// 单句 PCM 回归评测指标（用于量化对比 DSP 与分句策略调整）
+#[derive(Debug, Clone)]
+pub struct AudioMetrics {
+    pub duration_ms: u32,
+    pub sample_count: usize,
+    pub rms: f32,
+    pub active_rms: f32,
+    pub peak: f32,
+    pub dc_offset: f32,
+    pub clipped_samples: usize,
+    pub leading_silence_ms: u32,
+    pub trailing_silence_ms: u32,
+    pub chars_per_sec: f32,
+}
+
+/// 计算 PCM 音频质量与语速指标
+pub fn analyze_pcm(samples: &[f32], sample_rate: u32, text: &str) -> AudioMetrics {
+    if samples.is_empty() || sample_rate == 0 {
+        return AudioMetrics {
+            duration_ms: 0,
+            sample_count: 0,
+            rms: 0.0,
+            active_rms: 0.0,
+            peak: 0.0,
+            dc_offset: 0.0,
+            clipped_samples: 0,
+            leading_silence_ms: 0,
+            trailing_silence_ms: 0,
+            chars_per_sec: 0.0,
+        };
+    }
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut active_sq = 0.0f64;
+    let mut active_n = 0usize;
+    let mut peak = 0.0f32;
+    let mut clipped = 0usize;
+    const SILENCE_THRESH: f32 = 0.004;
+    const ACTIVE_THRESH: f32 = 0.005;
+
+    for &s in samples {
+        let a = s.abs();
+        sum += s as f64;
+        sum_sq += (s as f64) * (s as f64);
+        if a >= ACTIVE_THRESH {
+            active_sq += (s as f64) * (s as f64);
+            active_n += 1;
+        }
+        if a > peak {
+            peak = a;
+        }
+        if a >= 0.999 {
+            clipped += 1;
+        }
+    }
+    let n = samples.len();
+    let dc = (sum / n as f64) as f32;
+    let rms = (sum_sq / n as f64).sqrt() as f32;
+    let active_rms = if active_n > 0 {
+        (active_sq / active_n as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let first = samples.iter().position(|s| s.abs() >= SILENCE_THRESH).unwrap_or(n);
+    let last = samples.iter().rposition(|s| s.abs() >= SILENCE_THRESH);
+    let lead_ms = ((first as u64 * 1000) / sample_rate as u64) as u32;
+    let trail_ms = match last {
+        Some(idx) => (((n - 1 - idx) as u64 * 1000) / sample_rate as u64) as u32,
+        None => ((n as u64 * 1000) / sample_rate as u64) as u32,
+    };
+    let duration_ms = ((n as f64 / sample_rate as f64) * 1000.0).round() as u32;
+    let speakable = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || (0x4E00..=0x9FFF).contains(&(*c as u32)))
+        .count();
+    let cps = if duration_ms > 0 {
+        speakable as f32 / (duration_ms as f32 / 1000.0)
+    } else {
+        0.0
+    };
+    AudioMetrics {
+        duration_ms,
+        sample_count: n,
+        rms,
+        active_rms,
+        peak,
+        dc_offset: dc,
+        clipped_samples: clipped,
+        leading_silence_ms: lead_ms,
+        trailing_silence_ms: trail_ms,
+        chars_per_sec: cps,
+    }
+}
+
+/// 自动化中文音频回归评测固定句集（覆盖易翻车标点、数字、短句、长对话与中英混排）
+pub fn regression_sentences() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("short_exclaim", "“无需客套！”"),
+        ("short_sigh", "他轻声道：“哎……算了。”"),
+        ("colon_dialogue", "掌柜笑道：“客官，楼上请！”"),
+        ("time_and_date", "现在是2026/12/29的12:30，速度100%。"),
+        ("currency_symbols", "这套古籍标价$50，测试@符号→忽略。"),
+        ("dash_pause", "雨停了——远处传来一声钟响。"),
+        ("long_narrative", "青石板路被夜雨洗得发亮，巷口灯笼在微风中轻轻摇晃，映出屋檐下那道修长而沉默的身影。"),
+        ("question_turn", "“你当真不肯随我回去吗？”她微微抬眸，声音轻得几乎听不见。"),
+        ("polyphonic", "他重新整理好行囊，长长吐出一口气，朝朝阳升起的方向走去。"),
+        ("mixed_zh_en", "她在笔记本上写下Project Alpha的最终计划，然后合上封面。"),
+    ]
+}
+
+/// 温和裁剪句首/句尾过长死静音（保留 `keep_head_ms` 前气口与 `keep_tail_ms` 自然余音），
+/// 消除短句因固定首尾空白占比过高而显慢（如 5~7 字掉至 ~3.9 字/秒）造成的语速落差。
+pub fn trim_edge_silence(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    threshold: f32,
+    keep_head_ms: u32,
+    keep_tail_ms: u32,
+) {
+    if samples.is_empty() {
+        return;
+    }
+    let Some(first_active) = samples.iter().position(|s| s.abs() >= threshold) else {
+        return;
+    };
+    let last_active = samples
+        .iter()
+        .rposition(|s| s.abs() >= threshold)
+        .unwrap_or(first_active);
+    let keep_head = ((sample_rate as u64 * keep_head_ms as u64) / 1000) as usize;
+    let keep_tail = ((sample_rate as u64 * keep_tail_ms as u64) / 1000) as usize;
+    let start = first_active.saturating_sub(keep_head);
+    let end = (last_active + 1 + keep_tail).min(samples.len());
+    if start < end && (start > 0 || end < samples.len()) {
+        if end < samples.len() {
+            samples.truncate(end);
+        }
+        if start > 0 {
+            samples.drain(0..start);
+        }
     }
 }
 
@@ -387,5 +623,62 @@ mod tests {
             "下载，http， example.com a b"
         );
         assert_eq!(sanitize_for_kokoro("“！”"), "");
+    }
+
+    #[test]
+    fn test_trim_edge_silence() {
+        let sr = 24_000u32;
+        // 100ms head silence + 50ms signal + 200ms tail silence
+        let mut buf = vec![0.0f32; 2400];
+        buf.extend(vec![0.2f32; 1200]);
+        buf.extend(vec![0.0f32; 4800]);
+        trim_edge_silence(&mut buf, sr, 0.004, 30, 80);
+        // Expected: 30ms (720) + 50ms (1200) + 80ms (1920) = 3840 samples (160ms)
+        assert_eq!(buf.len(), 720 + 1200 + 1920);
+    }
+
+    #[test]
+    fn test_rms_normalize_consistency_and_no_clipping() {
+        let make_sine = |amp: f32| -> Vec<f32> {
+            (0..2400)
+                .map(|i| amp * (2.0 * PI * 440.0 * i as f32 / 24_000.0).sin())
+                .collect()
+        };
+        let mut quiet = make_sine(0.05);
+        let mut loud = make_sine(0.45);
+        apply_rms_normalize(&mut quiet, 0.085, 3.0, 0.92);
+        apply_rms_normalize(&mut loud, 0.085, 3.0, 0.92);
+        let mq = analyze_pcm(&quiet, 24_000, "你好");
+        let ml = analyze_pcm(&loud, 24_000, "你好");
+        assert!((mq.active_rms - ml.active_rms).abs() < 0.015, "q={} l={}", mq.active_rms, ml.active_rms);
+        assert_eq!(mq.clipped_samples, 0);
+        assert_eq!(ml.clipped_samples, 0);
+        assert!(mq.peak <= 0.921 && ml.peak <= 0.921);
+    }
+
+    #[test]
+    fn test_comfort_noise_and_breathing_pauses() {
+        let n1 = generate_comfort_noise(4800, 0.00055, 42);
+        let n2 = generate_comfort_noise(4800, 0.00055, 42);
+        assert_eq!(n1, n2);
+        let m = analyze_pcm(&n1, 24_000, "");
+        assert!(m.peak < 0.001, "peak={}", m.peak);
+        assert!(m.dc_offset.abs() < 0.0002, "dc={}", m.dc_offset);
+
+        assert!(trailing_breath_ms("他轻声道：“哎……”") > trailing_breath_ms("雨停了。"));
+        assert!(trailing_breath_ms("雨停了。") > trailing_breath_ms("雨停了，"));
+        assert!(trailing_breath_ms("雨停了，") > trailing_breath_ms("雨停了"));
+    }
+
+    #[test]
+    fn test_regression_corpus_sanitization() {
+        let corpus = regression_sentences();
+        assert!(corpus.len() >= 10);
+        for (name, text) in corpus {
+            let cleaned = sanitize_for_kokoro(text);
+            assert!(!cleaned.is_empty(), "corpus case {name} sanitized to empty");
+            assert!(!cleaned.contains('！') && !cleaned.contains('!'), "corpus case {name} leaked exclamation");
+            assert!(!cleaned.contains('@') && !cleaned.contains('→'), "corpus case {name} leaked symbol");
+        }
     }
 }

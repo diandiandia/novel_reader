@@ -256,12 +256,12 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
             let total_chunks = chunks.len();
             for (idx, (_, _, chunk_text)) in chunks.into_iter().enumerate() {
                 let lang = map_language(detect_language_tag(&chunk_text, speaker_name));
-                // 面向听书的标准朗读参数：进一步收紧采样并固定说话人种子，保持全书音色与语调稳定一致
+                // 面向听书的标准朗读参数：收紧采样并固定说话人种子，抑制 CPU/Metal 路径分叉导致的笑声/怪声
                 let options = qwen3_tts::SynthesisOptions {
                     max_length: estimate_max_frames(&chunk_text),
-                    temperature: 0.62,
-                    top_k: 24,
-                    top_p: 0.80,
+                    temperature: 0.35,
+                    top_k: 12,
+                    top_p: 0.70,
                     repetition_penalty: 1.12,
                     seed: Some(42 + speaker_idx as u64),
                     ..Default::default()

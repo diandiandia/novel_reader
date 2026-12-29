@@ -6,6 +6,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/database/app_database.dart';
@@ -30,6 +31,7 @@ Future<void> showRoleVoiceSheet({
   required ReaderPalette palette,
   required VoidCallback onToggleDenoise,
   required VoidCallback onUpdated,
+  VoidCallback? onPronunciationsUpdated,
   String? installedModelDir,
   String? kokoroModelDir,
   String? qwen3ModelDir,
@@ -37,6 +39,21 @@ Future<void> showRoleVoiceSheet({
   VoidCallback? onOpenModelManager,
 }) async {
   const uuid = Uuid();
+  const favPrefsKey = 'favorite_kokoro_voices';
+  Set<String> favoriteVoiceIds = {};
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    favoriteVoiceIds = (prefs.getStringList(favPrefsKey) ?? const []).toSet();
+  } catch (_) {
+    // 测试环境或无 prefs 插件时跳过收藏读取
+  }
+  Future<void> saveFavorites() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(favPrefsKey, favoriteVoiceIds.toList());
+    } catch (_) {}
+  }
+
   TtsEngineType currentEngine = activeEngine;
   String? currentModelDir = installedModelDir ??
       (currentEngine == TtsEngineType.qwen3CustomVoice
@@ -84,6 +101,7 @@ Future<void> showRoleVoiceSheet({
 
   var map = await loadRoleMapFor(currentEngine);
   var otherEngineCustomCount = await countOtherEngineCustomRoles(currentEngine);
+  var pronunciations = await AppDatabase.instance.listBookPronunciations(bookId);
   List<String> sortedRoleNames() {
     final names = map.keys.toList();
     names.sort((a, b) {
@@ -99,7 +117,9 @@ Future<void> showRoleVoiceSheet({
   String? previewingKey;
   String? previewError;
   String? pickingRoleName;
-  String genderFilter = 'all'; // 'all' | 'female' | 'male'
+  bool managingPronunciations = false;
+  String voiceFilter = 'recommended'; // 'recommended' | 'all' | 'favorite' | 'female' | 'male' | 'en'
+  String voiceSearch = '';
   final previewPlayer = AudioPlayer();
   File? lastPreviewFile;
   final supportsDesktopEngines =
@@ -250,6 +270,7 @@ Future<void> showRoleVoiceSheet({
       context: ctx,
       builder: (_) => _RoleEditorDialog(
         pool: pool,
+        favoriteIds: favoriteVoiceIds,
         existing: existing,
         initialName: initialName,
         accentColor: palette.accent,
@@ -389,14 +410,7 @@ Future<void> showRoleVoiceSheet({
             name != '旁白' && name != '对话角色' && !map.containsKey(name))
         .toList();
 
-    if (pickingRoleName != null) {
-      final roleName = pickingRoleName!;
-      final mapping = map[roleName]!;
-      final filteredVoices = voicePool.where((v) {
-        if (genderFilter == 'all') return true;
-        return v.gender == genderFilter;
-      }).toList();
-
+    if (managingPronunciations) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -407,14 +421,12 @@ Future<void> showRoleVoiceSheet({
                 IconButton(
                   tooltip: '返回角色列表',
                   icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 17),
-                  onPressed: () => setPanelState(() {
-                    pickingRoleName = null;
-                    genderFilter = 'all';
-                  }),
+                  onPressed: () =>
+                      setPanelState(() => managingPronunciations = false),
                 ),
                 Expanded(
                   child: Text(
-                    '为「$roleName」选择音色',
+                    '本书自定义读音（${pronunciations.length}）',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(ctx)
@@ -434,21 +446,232 @@ Future<void> showRoleVoiceSheet({
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-            child: Wrap(
-              spacing: 8,
+            child: Row(
               children: [
-                for (final entry in const [
-                  ('all', '全部'),
-                  ('female', '女声'),
-                  ('male', '男声'),
-                ])
-                  ChoiceChip(
-                    label: Text(entry.$2),
-                    selected: genderFilter == entry.$1,
-                    onSelected: (_) =>
-                        setPanelState(() => genderFilter = entry.$1),
+                Expanded(
+                  child: Text(
+                    '仅在朗读时替换对应字词，不影响原文显示；也可在阅读页长按词语点「读音」添加',
+                    style: TextStyle(fontSize: 11.5, color: palette.secondaryText),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonalIcon(
+                  onPressed: () async {
+                    final srcCtrl = TextEditingController();
+                    final repCtrl = TextEditingController();
+                    final saved = await showDialog<({String src, String rep})>(
+                      context: ctx,
+                      builder: (dCtx) => AlertDialog(
+                        title: const Text('新增读音修正'),
+                        content: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TextField(
+                              controller: srcCtrl,
+                              autofocus: true,
+                              decoration: const InputDecoration(
+                                labelText: '原词（如：重山、林朝）',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: repCtrl,
+                              decoration: const InputDecoration(
+                                labelText: '替换为同音词（如：虫山、林潮）',
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                          ],
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(dCtx),
+                            child: const Text('取消'),
+                          ),
+                          FilledButton(
+                            onPressed: () {
+                              final s = srcCtrl.text.trim();
+                              final r = repCtrl.text.trim();
+                              if (s.isEmpty || r.isEmpty) return;
+                              Navigator.pop(dCtx, (src: s, rep: r));
+                            },
+                            child: const Text('保存'),
+                          ),
+                        ],
+                      ),
+                    );
+                    srcCtrl.dispose();
+                    repCtrl.dispose();
+                    if (saved == null) return;
+                    final rule = BookPronunciation(
+                      id: uuid.v4(),
+                      bookId: bookId,
+                      sourceText: saved.src,
+                      replaceText: saved.rep,
+                      updatedAt: DateTime.now().millisecondsSinceEpoch,
+                    );
+                    await AppDatabase.instance.upsertBookPronunciation(rule);
+                    final next =
+                        await AppDatabase.instance.listBookPronunciations(bookId);
+                    setPanelState(() => pronunciations = next);
+                    onPronunciationsUpdated?.call();
+                  },
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: const Text('添加'),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: pronunciations.isEmpty
+                ? Center(
+                    child: Text(
+                      '暂无自定义读音规则',
+                      style: TextStyle(color: palette.secondaryText),
+                    ),
+                  )
+                : ListView.separated(
+                    controller: scrollCtrl,
+                    itemCount: pronunciations.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, i) {
+                      final rule = pronunciations[i];
+                      return ListTile(
+                        leading: Icon(Icons.record_voice_over_rounded,
+                            size: 19, color: palette.accent),
+                        title: Text('${rule.sourceText}  →  ${rule.replaceText}'),
+                        trailing: IconButton(
+                          tooltip: '删除',
+                          icon: Icon(
+                            Icons.delete_outline_rounded,
+                            size: 19,
+                            color: Theme.of(ctx).colorScheme.error,
+                          ),
+                          onPressed: () async {
+                            await AppDatabase.instance
+                                .deleteBookPronunciation(rule.id);
+                            final next = await AppDatabase.instance
+                                .listBookPronunciations(bookId);
+                            setPanelState(() => pronunciations = next);
+                            onPronunciationsUpdated?.call();
+                          },
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      );
+    }
+
+    if (pickingRoleName != null) {
+      final roleName = pickingRoleName!;
+      final mapping = map[roleName]!;
+      final query = voiceSearch.trim().toLowerCase();
+      final filteredVoices = voicePool.where((v) {
+        if (query.isNotEmpty) {
+          final hit = v.voiceId.toLowerCase().contains(query) ||
+              v.label.toLowerCase().contains(query);
+          if (!hit) return false;
+        }
+        return switch (voiceFilter) {
+          'recommended' =>
+            voicePool.length <= 12 || v.recommended || v.voiceId == mapping.voiceId,
+          'favorite' => favoriteVoiceIds.contains(v.voiceId),
+          'female' => v.gender == 'female',
+          'male' => v.gender == 'male',
+          'en' => v.language == 'en',
+          _ => true,
+        };
+      }).toList();
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 2, 12, 6),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: '返回角色列表',
+                  icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 17),
+                  onPressed: () => setPanelState(() {
+                    pickingRoleName = null;
+                    voiceFilter =
+                        voicePool.length > 12 ? 'recommended' : 'all';
+                    voiceSearch = '';
+                  }),
+                ),
+                Expanded(
+                  child: Text(
+                    '为「$roleName」选择音色（共 ${voicePool.length} 位）',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(ctx)
+                        .textTheme
+                        .titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (showCloseButton)
+                  IconButton(
+                    tooltip: '关闭',
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    onPressed: () => Navigator.pop(ctx),
                   ),
               ],
+            ),
+          ),
+          if (voicePool.length > 12)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: TextField(
+                decoration: InputDecoration(
+                  hintText: '搜索编号或名称（如 zf_042、zm_065、maple）',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onChanged: (val) => setPanelState(() {
+                  voiceSearch = val;
+                  if (val.trim().isNotEmpty && voiceFilter == 'recommended') {
+                    voiceFilter = 'all';
+                  }
+                }),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final entry in [
+                    if (voicePool.length > 12) ('recommended', '精选'),
+                    ('all', '全部'),
+                    ('favorite', '收藏 (${favoriteVoiceIds.length})'),
+                    ('female', '女声'),
+                    ('male', '男声'),
+                    if (voicePool.any((v) => v.language == 'en')) ('en', '英文'),
+                  ]) ...[
+                    ChoiceChip(
+                      label: Text(entry.$2),
+                      selected: voiceFilter == entry.$1,
+                      onSelected: (_) =>
+                          setPanelState(() => voiceFilter = entry.$1),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                ],
+              ),
             ),
           ),
           if (previewError != null)
@@ -461,68 +684,112 @@ Future<void> showRoleVoiceSheet({
             ),
           const Divider(height: 1),
           Expanded(
-            child: ListView.separated(
-              controller: scrollCtrl,
-              itemCount: filteredVoices.length,
-              separatorBuilder: (_, __) => const Divider(height: 1),
-              itemBuilder: (_, i) {
-                final v = filteredVoices[i];
-                final selected = v.voiceId == mapping.voiceId;
-                final previewKey = 'pick:$roleName:${v.voiceId}';
-                final isPreviewing = previewingKey == previewKey;
-                return ListTile(
-                  selected: selected,
-                  leading: Icon(
-                    selected
-                        ? Icons.check_circle_rounded
-                        : (v.gender == 'female'
-                            ? Icons.record_voice_over_rounded
-                            : Icons.graphic_eq_rounded),
-                    size: 20,
-                    color: selected ? palette.accent : palette.secondaryText,
+            child: filteredVoices.isEmpty
+                ? Center(
+                    child: Text(
+                      voiceFilter == 'favorite'
+                          ? '暂无收藏音色，点击星标即可收藏'
+                          : '未找到匹配音色',
+                      style: TextStyle(color: palette.secondaryText),
+                    ),
+                  )
+                : ListView.separated(
+                    controller: scrollCtrl,
+                    itemCount: filteredVoices.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, i) {
+                      final v = filteredVoices[i];
+                      final selected = v.voiceId == mapping.voiceId;
+                      final isFav = favoriteVoiceIds.contains(v.voiceId);
+                      final previewKey = 'pick:$roleName:${v.voiceId}';
+                      final isPreviewing = previewingKey == previewKey;
+                      return ListTile(
+                        selected: selected,
+                        leading: Icon(
+                          selected
+                              ? Icons.check_circle_rounded
+                              : (v.gender == 'female'
+                                  ? Icons.record_voice_over_rounded
+                                  : Icons.graphic_eq_rounded),
+                          size: 20,
+                          color:
+                              selected ? palette.accent : palette.secondaryText,
+                        ),
+                        title: Text(v.label,
+                            style: const TextStyle(fontSize: 14)),
+                        subtitle: Text(
+                          '${v.gender == 'female' ? '女声' : '男声'} · SID ${v.sid}${v.recommended ? ' · 精选' : ''}',
+                          style: TextStyle(
+                              fontSize: 11, color: palette.secondaryText),
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: isFav ? '取消收藏' : '收藏音色',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(
+                                isFav
+                                    ? Icons.star_rounded
+                                    : Icons.star_border_rounded,
+                                size: 20,
+                                color: isFav
+                                    ? Colors.amber.shade600
+                                    : palette.secondaryText,
+                              ),
+                              onPressed: () async {
+                                setPanelState(() {
+                                  if (isFav) {
+                                    favoriteVoiceIds.remove(v.voiceId);
+                                  } else {
+                                    favoriteVoiceIds.add(v.voiceId);
+                                  }
+                                });
+                                await saveFavorites();
+                              },
+                            ),
+                            IconButton(
+                              tooltip: isPreviewing ? '停止试听' : '试听',
+                              visualDensity: VisualDensity.compact,
+                              icon: isPreviewing
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2),
+                                    )
+                                  : Icon(Icons.play_circle_outline_rounded,
+                                      color: palette.accent),
+                              onPressed: () => previewVoice(
+                                  previewKey, roleName, v, setPanelState),
+                            ),
+                          ],
+                        ),
+                        onTap: () async {
+                          final updated = BookRoleMapping(
+                            id: mapping.id,
+                            bookId: bookId,
+                            roleName: roleName,
+                            aliases: mapping.aliases,
+                            roleType: mapping.roleType,
+                            engineKind: currentEngine.engineKey,
+                            voiceId: v.voiceId,
+                            speed: mapping.speed,
+                            updatedAt: DateTime.now().millisecondsSinceEpoch,
+                          );
+                          await AppDatabase.instance.upsertBookRole(updated);
+                          setPanelState(() {
+                            map[roleName] = updated;
+                            pickingRoleName = null;
+                            voiceFilter =
+                                voicePool.length > 12 ? 'recommended' : 'all';
+                            voiceSearch = '';
+                          });
+                          onUpdated();
+                        },
+                      );
+                    },
                   ),
-                  title: Text(v.label, style: const TextStyle(fontSize: 14)),
-                  subtitle: Text(
-                    v.gender == 'female' ? '女声' : '男声',
-                    style:
-                        TextStyle(fontSize: 11, color: palette.secondaryText),
-                  ),
-                  trailing: IconButton(
-                    tooltip: isPreviewing ? '停止试听' : '试听',
-                    icon: isPreviewing
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Icon(Icons.play_circle_outline_rounded,
-                            color: palette.accent),
-                    onPressed: () =>
-                        previewVoice(previewKey, roleName, v, setPanelState),
-                  ),
-                  onTap: () async {
-                    final updated = BookRoleMapping(
-                      id: mapping.id,
-                      bookId: bookId,
-                      roleName: roleName,
-                      aliases: mapping.aliases,
-                      roleType: mapping.roleType,
-                      engineKind: currentEngine.engineKey,
-                      voiceId: v.voiceId,
-                      speed: mapping.speed,
-                      updatedAt: DateTime.now().millisecondsSinceEpoch,
-                    );
-                    await AppDatabase.instance.upsertBookRole(updated);
-                    setPanelState(() {
-                      map[roleName] = updated;
-                      pickingRoleName = null;
-                      genderFilter = 'all';
-                    });
-                    onUpdated();
-                  },
-                );
-              },
-            ),
           ),
         ],
       );
@@ -606,13 +873,22 @@ Future<void> showRoleVoiceSheet({
           ),
         SwitchListTile(
           contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-          title: const Text('DSP 底噪抑制与防爆音'),
-          subtitle: const Text('80Hz 高通滤波 + 温和噪声门 + 15ms 淡入淡出'),
+          title: const Text('DSP 音质增强与响度平衡'),
+          subtitle: const Text('80Hz 高通 + RMS 响度均衡 + 舒适底噪 + 12ms 淡入淡出'),
           value: localDenoise,
           onChanged: (val) {
             setPanelState(() => localDenoise = val);
             onToggleDenoise();
           },
+        ),
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+          dense: true,
+          leading: Icon(Icons.spellcheck_rounded, size: 19, color: palette.accent),
+          title: Text('本书自定义读音（${pronunciations.length}）'),
+          subtitle: const Text('修正人名、地名与多音字读法'),
+          trailing: const Icon(Icons.chevron_right_rounded, size: 20),
+          onTap: () => setPanelState(() => managingPronunciations = true),
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 4, 16, 10),
@@ -782,7 +1058,9 @@ Future<void> showRoleVoiceSheet({
                                 size: 20),
                             onPressed: () => setPanelState(() {
                               pickingRoleName = roleName;
-                              genderFilter = 'all';
+                              voiceFilter =
+                                  voicePool.length > 12 ? 'recommended' : 'all';
+                              voiceSearch = '';
                               previewError = null;
                             }),
                           ),
@@ -937,6 +1215,7 @@ Future<void> showRoleVoiceSheet({
 
 class _RoleEditorDialog extends StatefulWidget {
   final List<KokoroVoiceOption> pool;
+  final Set<String> favoriteIds;
   final BookRoleMapping? existing;
   final String? initialName;
   final Color accentColor;
@@ -946,6 +1225,7 @@ class _RoleEditorDialog extends StatefulWidget {
 
   const _RoleEditorDialog({
     required this.pool,
+    this.favoriteIds = const {},
     required this.accentColor,
     required this.onPreviewVoice,
     required this.onStopPreview,
@@ -962,6 +1242,7 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
   late final TextEditingController _aliasCtrl;
   late String _gender; // 'male' | 'female'
   late String _voiceId;
+  bool _showAllVoices = false;
   bool _isPreviewing = false;
   String? _previewError;
   int _previewNonce = 0;
@@ -1024,8 +1305,16 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final genderVoices =
+    final allGenderVoices =
         widget.pool.where((v) => v.gender == _gender).toList();
+    final genderVoices = (!_showAllVoices && widget.pool.length > 12)
+        ? allGenderVoices
+            .where((v) =>
+                v.recommended ||
+                widget.favoriteIds.contains(v.voiceId) ||
+                v.voiceId == _voiceId)
+            .toList()
+        : allGenderVoices;
     if (!genderVoices.any((v) => v.voiceId == _voiceId) &&
         genderVoices.isNotEmpty) {
       _voiceId = genderVoices.first.voiceId;
@@ -1152,6 +1441,31 @@ class _RoleEditorDialogState extends State<_RoleEditorDialog> {
                   ),
                 ],
               ),
+              if (widget.pool.length > 12)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 4, vertical: 4),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () =>
+                        setState(() => _showAllVoices = !_showAllVoices),
+                    icon: Icon(
+                      _showAllVoices
+                          ? Icons.unfold_less_rounded
+                          : Icons.unfold_more_rounded,
+                      size: 16,
+                    ),
+                    label: Text(
+                      _showAllVoices
+                          ? '仅显示精选与收藏'
+                          : '展开全部音色（${allGenderVoices.length}）',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
               if (_previewError != null) ...[
                 const SizedBox(height: 8),
                 Text(

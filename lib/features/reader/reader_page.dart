@@ -99,7 +99,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   double _ttsOrbDragDx = 0.0;
   double _measuredBottomBarHeight = 120.0;
   int? _chapterSliderPreviewIdx;
-  int? _hoveredParagraphIdx;
   bool _isDualColumn = false;
   double _centerGapWidth = 57.0;
   bool _followTtsPage = true;
@@ -146,7 +145,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   static const Duration _chromeAutoHideDuration = Duration(seconds: 4);
   static const Duration _ttsAutoCollapseDuration = Duration(milliseconds: 4500);
   static const double _tocSidebarWidth = 312.0;
-  static const double _hoverGutterWidth = 26.0;
 
   double get _macTitlebarClearance => Platform.isMacOS ? 26.0 : 0.0;
 
@@ -641,6 +639,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     final menuSpaceAbove = resolvedRect.top - minTop;
     final showBelow = menuSpaceAbove < 62.0;
 
+    final canFixPronunciation = quoteText.trim().isNotEmpty &&
+        quoteText.trim().length <= 16 &&
+        !quoteText.contains('\n');
+
     String? chosenAction;
     await showGeneralDialog<void>(
       context: context,
@@ -665,7 +667,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           child: ConstrainedBox(
             constraints: BoxConstraints(
               maxWidth: (curSize.width - curPad.horizontal - 24.0)
-                  .clamp(180.0, 420.0),
+                  .clamp(180.0, 480.0),
             ),
             child: _FloatingSelectionMenu(
               palette: palette,
@@ -679,6 +681,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 chosenAction = 'lookup';
                 Navigator.pop(ctx);
               },
+              onFixPronunciation: canFixPronunciation
+                  ? () {
+                      chosenAction = 'pronunciation';
+                      Navigator.pop(ctx);
+                    }
+                  : null,
               onCopy: () {
                 chosenAction = 'copy';
                 Navigator.pop(ctx);
@@ -712,6 +720,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
       case 'lookup':
         await SystemDictionary.lookupSmart(context, quoteText);
         break;
+      case 'pronunciation':
+        _keyboardFocus.unfocus();
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        if (!mounted) return;
+        await _openPronunciationDialog(quoteText.trim());
+        break;
       case 'copy':
         await Clipboard.setData(ClipboardData(text: quoteText));
         if (mounted) {
@@ -740,6 +754,117 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
         break;
     }
     _restoreKeyboardFocus();
+  }
+
+  Future<void> _openPronunciationDialog(String sourceText) async {
+    final existingList =
+        await AppDatabase.instance.listBookPronunciations(widget.book.id);
+    if (!mounted) return;
+    final existing = existingList
+        .where((r) => r.sourceText == sourceText)
+        .firstOrNull;
+    final repCtrl = TextEditingController(text: existing?.replaceText ?? '');
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: const Text('修正本书读音'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '原词：「$sourceText」',
+              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '仅在朗读时替换，不影响原文显示',
+              style: TextStyle(
+                fontSize: 12,
+                color: ref.read(readerSettingsProvider).theme.palette.secondaryText,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: repCtrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '替换为同音词（如：潮、虫山）',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onSubmitted: (val) {
+                final t = val.trim();
+                if (t.isNotEmpty) Navigator.pop(dCtx, t);
+              },
+            ),
+          ],
+        ),
+        actions: [
+          if (existing != null)
+            TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(dCtx).colorScheme.error,
+              ),
+              onPressed: () async {
+                await AppDatabase.instance.deleteBookPronunciation(existing.id);
+                await ref
+                    .read(ttsControllerProvider.notifier)
+                    .reloadPronunciations(widget.book.id);
+                if (dCtx.mounted) Navigator.pop(dCtx);
+                if (mounted) {
+                  ScaffoldMessenger.of(context)
+                    ..hideCurrentSnackBar()
+                    ..showSnackBar(
+                      const SnackBar(
+                        content: Text('已删除该读音修正'),
+                        behavior: SnackBarBehavior.floating,
+                        duration: Duration(milliseconds: 1200),
+                      ),
+                    );
+                }
+              },
+              child: const Text('删除'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final t = repCtrl.text.trim();
+              if (t.isEmpty) return;
+              Navigator.pop(dCtx, t);
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    repCtrl.dispose();
+    if (result == null || result.isEmpty) return;
+    final rule = BookPronunciation(
+      id: existing?.id ?? const Uuid().v4(),
+      bookId: widget.book.id,
+      sourceText: sourceText,
+      replaceText: result,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await AppDatabase.instance.upsertBookPronunciation(rule);
+    await ref
+        .read(ttsControllerProvider.notifier)
+        .reloadPronunciations(widget.book.id);
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('已保存读音修正：$sourceText → $result'),
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(milliseconds: 1500),
+          ),
+        );
+    }
   }
 
   Future<void> _openNoteAndHighlightSheet({
@@ -2533,10 +2658,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     ReaderSettings settings,
     TtsPlaybackState tts,
   ) {
-    final showHoverGutter =
-        UiBreakpoints.isExpanded(MediaQuery.sizeOf(context).width) ||
-            MediaQuery.sizeOf(context).width >= 560;
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: page.slices.asMap().entries.map((entry) {
@@ -2572,7 +2693,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
             tts.currentSegment!.chapterIdx == _chapterIdx &&
             tts.currentSegment!.paragraphIdx == slice.paragraphIdx;
 
-        final isHovered = _hoveredParagraphIdx == slice.paragraphIdx;
         final ttsSpan = _ttsSpanHighlight(
             slice, settings, tts.currentSegment, palette.accent);
 
@@ -2660,59 +2780,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           ),
         );
 
-        final ttsActiveForBook =
-            tts.isActive && tts.activeBookId == widget.book.id;
-        return MouseRegion(
-          onEnter: (e) {
-            if (isPrecisionPointer(e.kind)) {
-              setState(() => _hoveredParagraphIdx = slice.paragraphIdx);
-            }
-          },
-          onExit: (_) {
-            if (_hoveredParagraphIdx == slice.paragraphIdx) {
-              setState(() => _hoveredParagraphIdx = null);
-            }
-          },
-          child: GestureDetector(
-            onSecondaryTapDown: (d) =>
-                _showParagraphActions(slice, anchor: d.globalPosition),
-            // 纯净阅读模式下不响应双击/单击起播，只有点击底栏「朗读」或长按菜单「从此处朗读」才进入朗读模式
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                paragraphBox,
-                if (ttsActiveForBook &&
-                    showHoverGutter &&
-                    !slice.isHeading &&
-                    isHovered)
-                  Positioned(
-                    left: -_hoverGutterWidth,
-                    top: 0,
-                    bottom: 0,
-                    width: _hoverGutterWidth + 4,
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Tooltip(
-                          message: '从此处朗读',
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(12),
-                            onTap: () =>
-                                _startTtsAtParagraph(slice.paragraphIdx),
-                            child: Icon(
-                              Icons.play_circle_outline_rounded,
-                              size: 20,
-                              color: palette.accent.withValues(alpha: 0.85),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+        return GestureDetector(
+          onSecondaryTapDown: (d) =>
+              _showParagraphActions(slice, anchor: d.globalPosition),
+          // 纯净阅读模式下不响应双击/单击起播，只有点击底栏「朗读」或右键/长按菜单「从此处朗读」才进入朗读模式
+          child: paragraphBox,
         );
       }).toList(),
     );
@@ -2866,6 +2938,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
         onUpdated: () {
           configChanged = true;
           notifier.reloadRoles(widget.book.id);
+        },
+        onPronunciationsUpdated: () {
+          notifier.reloadPronunciations(widget.book.id);
         },
       );
     } finally {
@@ -3634,6 +3709,7 @@ class _FloatingSelectionMenu extends StatelessWidget {
   final double arrowTargetGlobalX;
   final VoidCallback onPlayFromHere;
   final VoidCallback onLookup;
+  final VoidCallback? onFixPronunciation;
   final VoidCallback onCopy;
   final VoidCallback onNote;
 
@@ -3643,6 +3719,7 @@ class _FloatingSelectionMenu extends StatelessWidget {
     required this.arrowTargetGlobalX,
     required this.onPlayFromHere,
     required this.onLookup,
+    this.onFixPronunciation,
     required this.onCopy,
     required this.onNote,
   });
@@ -3732,6 +3809,14 @@ class _FloatingSelectionMenu extends StatelessWidget {
                     label: '查询',
                     onTap: onLookup,
                   ),
+                  if (onFixPronunciation != null) ...[
+                    _divider(),
+                    _actionButton(
+                      icon: Icons.spellcheck_rounded,
+                      label: '读音',
+                      onTap: onFixPronunciation!,
+                    ),
+                  ],
                   _divider(),
                   _actionButton(
                     icon: Icons.copy_rounded,

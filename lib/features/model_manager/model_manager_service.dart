@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
@@ -250,6 +251,16 @@ class ModelManagerNotifier extends StateNotifier<Map<String, ModelItemState>> {
     final targetDir = Directory(p.join(docsDir.path, 'models', modelId));
     if (!await targetDir.exists()) {
       await targetDir.create(recursive: true);
+    }
+    if (Platform.isIOS) {
+      try {
+        await const MethodChannel('com.novelreader/storage').invokeMethod<bool>(
+          'excludeFromBackup',
+          {'path': p.join(docsDir.path, 'models')},
+        );
+      } catch (_) {
+        // 测试或无原生通道环境静默忽略
+      }
     }
 
     final client = http.Client();

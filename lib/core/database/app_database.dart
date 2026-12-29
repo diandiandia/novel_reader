@@ -54,6 +54,39 @@ class BookRoleMapping {
       );
 }
 
+class BookPronunciation {
+  final String id;
+  final String bookId;
+  final String sourceText;
+  final String replaceText;
+  final int updatedAt;
+
+  const BookPronunciation({
+    required this.id,
+    required this.bookId,
+    required this.sourceText,
+    required this.replaceText,
+    required this.updatedAt,
+  });
+
+  Map<String, Object?> toMap() => {
+        'id': id,
+        'book_id': bookId,
+        'source_text': sourceText,
+        'replace_text': replaceText,
+        'updated_at': updatedAt,
+      };
+
+  factory BookPronunciation.fromMap(Map<String, Object?> map) =>
+      BookPronunciation(
+        id: map['id'] as String,
+        bookId: map['book_id'] as String,
+        sourceText: map['source_text'] as String,
+        replaceText: map['replace_text'] as String,
+        updatedAt: (map['updated_at'] as int?) ?? 0,
+      );
+}
+
 class AppDatabase {
   AppDatabase._();
   static final AppDatabase instance = AppDatabase._();
@@ -66,10 +99,33 @@ class AppDatabase {
     final dbPath = p.join(dir.path, 'novel_reader_v3.db');
     _db = await openDatabase(
       dbPath,
-      version: 3,
+      version: 4,
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
     );
     return _db!;
+  }
+
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 4) {
+      await _createPronunciationsTable(db);
+    }
+  }
+
+  Future<void> _createPronunciationsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS book_pronunciations (
+        id TEXT PRIMARY KEY,
+        book_id TEXT NOT NULL,
+        source_text TEXT NOT NULL,
+        replace_text TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_book_pronunciations_unique
+        ON book_pronunciations(book_id, source_text);
+    ''');
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -161,6 +217,8 @@ class AppDatabase {
         installed_at INTEGER NOT NULL
       );
     ''');
+
+    await _createPronunciationsTable(db);
   }
 
   Future<List<Book>> listBooks() async {
@@ -377,5 +435,30 @@ class AppDatabase {
   Future<void> deleteModelPackage(String modelId) async {
     final db = await database;
     await db.delete('model_packages', where: 'model_id = ?', whereArgs: [modelId]);
+  }
+
+  Future<List<BookPronunciation>> listBookPronunciations(String bookId) async {
+    final db = await database;
+    final rows = await db.query(
+      'book_pronunciations',
+      where: 'book_id = ?',
+      whereArgs: [bookId],
+      orderBy: 'updated_at DESC',
+    );
+    return rows.map(BookPronunciation.fromMap).toList();
+  }
+
+  Future<void> upsertBookPronunciation(BookPronunciation rule) async {
+    final db = await database;
+    await db.insert(
+      'book_pronunciations',
+      rule.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> deleteBookPronunciation(String id) async {
+    final db = await database;
+    await db.delete('book_pronunciations', where: 'id = ?', whereArgs: [id]);
   }
 }

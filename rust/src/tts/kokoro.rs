@@ -3,7 +3,10 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Result};
 #[cfg(feature = "sherpa-kokoro")]
-use super::dsp::{apply_cosine_fade, pause_ms_after_chunk};
+use super::dsp::{
+    apply_cosine_fade, generate_comfort_noise, pause_ms_after_chunk, trailing_breath_ms,
+    trim_edge_silence,
+};
 use super::dsp::{encode_wav_pcm16, process_pcm, sanitize_for_kokoro, DspConfig};
 use super::engine::{SynthesisRequest, SynthesizedAudio, TtsEngine, TtsEngineKind, VoiceProfile};
 use crate::role_engine::{split_long_text, MAX_TTS_SENTENCE_CHARS};
@@ -48,11 +51,13 @@ fn recommended_kokoro_threads() -> i32 {
     }
 }
 
-/// Android 上将 Kokoro 推理相关线程从 UI 高优先级（实测 FRB 线程为 NI=-10）降至 NI=+4，
-/// 避免与 Flutter 120Hz 渲染和 ExoPlayer 抢占大核、减少 X925 满频冲刺导致的发热与卡顿。
-/// 新建的 ONNX Runtime 工作线程会继承调用线程的 nice 值。
+/// 移动端推理线程能效调优：
+/// - Android：将推理相关线程从 UI 高优先级（实测 FRB 线程为 NI=-10）降至 NI=+4，
+///   避免与 Flutter 120Hz 渲染和 ExoPlayer 抢占大核、减少满频冲刺导致的发热与卡顿。
+/// - iOS：将线程 QoS 设为 QOS_CLASS_USER_INITIATED (0x19)，避免继承 UI 交互优先级
+///   抢占 120Hz ProMotion 主线程；新建的 ONNX Runtime 工作线程会继承该 QoS。
 #[cfg(all(feature = "sherpa-kokoro", target_os = "android"))]
-fn lower_android_tts_thread_priority() {
+fn tune_mobile_tts_thread_priority() {
     extern "C" {
         fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     }
@@ -64,8 +69,23 @@ fn lower_android_tts_thread_priority() {
     }
 }
 
-#[cfg(all(feature = "sherpa-kokoro", not(target_os = "android")))]
-fn lower_android_tts_thread_priority() {}
+#[cfg(all(feature = "sherpa-kokoro", target_os = "ios"))]
+fn tune_mobile_tts_thread_priority() {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // <sys/qos.h>: QOS_CLASS_USER_INITIATED = 0x19
+    const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
+#[cfg(all(
+    feature = "sherpa-kokoro",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+fn tune_mobile_tts_thread_priority() {}
 
 /// 直接托管所有 CString 生命周期的 sherpa-onnx OfflineTts 封装：
 /// 修复 sherpa-rs 0.6.8 中 `rule_fsts.map(|v| v.as_ptr())` 提前释放 CString 的悬垂指针 Bug。
@@ -145,7 +165,8 @@ impl SafeKokoroTts {
                     .unwrap_or(std::ptr::null()),
                 max_num_sentences: 1,
                 rule_fars: std::ptr::null(),
-                silence_scale: 0.2,
+                // 适度放宽句内停顿（0.2 -> 0.35），让长句分句气口更从容、跨句音高落差更自然
+                silence_scale: 0.35,
             };
             sherpa_rs_sys::SherpaOnnxCreateOfflineTts(&config)
         };
@@ -177,20 +198,61 @@ impl SafeKokoroTts {
     }
 }
 
-/// kokoro-multi-lang-v1_1 精选默认音色池（涵盖旁白沉稳男声、年轻男女角色声与英文女声）
-/// 完整模型共 103 个说话人：0-2 英文女声，3-57 中文女声 zf_*，58-102 中文男声 zm_*
+/// kokoro-multi-lang-v1_1 全部 103 位说话人（与 HuggingFace hexgrad/Kokoro-82M-v1.1-zh/voices 及 sherpa-onnx voices.bin 严格对齐）：
+/// 0-1 美式英文女声 af_*，2 英式英文女声 bf_*，3-57 中文女声 zf_*（55 位），58-102 中文男声 zm_*（45 位）
+const KOKORO_V11_SPEAKERS: &[(i32, &str)] = &[
+    (0, "af_maple"), (1, "af_sol"), (2, "bf_vale"),
+    (3, "zf_001"), (4, "zf_002"), (5, "zf_003"), (6, "zf_004"), (7, "zf_005"),
+    (8, "zf_006"), (9, "zf_007"), (10, "zf_008"), (11, "zf_017"), (12, "zf_018"),
+    (13, "zf_019"), (14, "zf_021"), (15, "zf_022"), (16, "zf_023"), (17, "zf_024"),
+    (18, "zf_026"), (19, "zf_027"), (20, "zf_028"), (21, "zf_032"), (22, "zf_036"),
+    (23, "zf_038"), (24, "zf_039"), (25, "zf_040"), (26, "zf_042"), (27, "zf_043"),
+    (28, "zf_044"), (29, "zf_046"), (30, "zf_047"), (31, "zf_048"), (32, "zf_049"),
+    (33, "zf_051"), (34, "zf_059"), (35, "zf_060"), (36, "zf_067"), (37, "zf_070"),
+    (38, "zf_071"), (39, "zf_072"), (40, "zf_073"), (41, "zf_074"), (42, "zf_075"),
+    (43, "zf_076"), (44, "zf_077"), (45, "zf_078"), (46, "zf_079"), (47, "zf_083"),
+    (48, "zf_084"), (49, "zf_085"), (50, "zf_086"), (51, "zf_087"), (52, "zf_088"),
+    (53, "zf_090"), (54, "zf_092"), (55, "zf_093"), (56, "zf_094"), (57, "zf_099"),
+    (58, "zm_009"), (59, "zm_010"), (60, "zm_011"), (61, "zm_012"), (62, "zm_013"),
+    (63, "zm_014"), (64, "zm_015"), (65, "zm_016"), (66, "zm_020"), (67, "zm_025"),
+    (68, "zm_029"), (69, "zm_030"), (70, "zm_031"), (71, "zm_033"), (72, "zm_034"),
+    (73, "zm_035"), (74, "zm_037"), (75, "zm_041"), (76, "zm_045"), (77, "zm_050"),
+    (78, "zm_052"), (79, "zm_053"), (80, "zm_054"), (81, "zm_055"), (82, "zm_056"),
+    (83, "zm_057"), (84, "zm_058"), (85, "zm_061"), (86, "zm_062"), (87, "zm_063"),
+    (88, "zm_064"), (89, "zm_065"), (90, "zm_066"), (91, "zm_068"), (92, "zm_069"),
+    (93, "zm_080"), (94, "zm_081"), (95, "zm_082"), (96, "zm_089"), (97, "zm_091"),
+    (98, "zm_095"), (99, "zm_096"), (100, "zm_097"), (101, "zm_098"), (102, "zm_100"),
+];
+
 pub fn curated_kokoro_v11_voices() -> Vec<VoiceProfile> {
-    vec![
-        VoiceProfile { voice_id: "zm_009".into(), speaker_sid: 58, display_name: "沉稳旁白男声 (zm_009)".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zm_010".into(), speaker_sid: 59, display_name: "清朗青年男声 (zm_010)".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zm_016".into(), speaker_sid: 65, display_name: "低沉大叔男声 (zm_016)".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zm_025".into(), speaker_sid: 67, display_name: "温和叙事男声 (zm_025)".into(), gender: "male".into(), language: "zh".into(), recommended: false },
-        VoiceProfile { voice_id: "zf_001".into(), speaker_sid: 3,  display_name: "温柔叙事女声 (zf_001)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zf_002".into(), speaker_sid: 4,  display_name: "清亮少女声 (zf_002)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zf_008".into(), speaker_sid: 10, display_name: "知性御姐女声 (zf_008)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zf_018".into(), speaker_sid: 12, display_name: "轻柔细腻女声 (zf_018)".into(), gender: "female".into(), language: "zh".into(), recommended: false },
-        VoiceProfile { voice_id: "af_maple".into(), speaker_sid: 0, display_name: "English Female (af_maple)".into(), gender: "female".into(), language: "en".into(), recommended: false },
-    ]
+    KOKORO_V11_SPEAKERS
+        .iter()
+        .map(|&(sid, id)| {
+            let (display_name, gender, language, recommended) = match id {
+                "zm_009" => ("沉稳旁白男声 (zm_009)".to_string(), "male", "zh", true),
+                "zm_010" => ("清朗青年男声 (zm_010)".to_string(), "male", "zh", true),
+                "zm_016" => ("低沉大叔男声 (zm_016)".to_string(), "male", "zh", true),
+                "zm_025" => ("温和叙事男声 (zm_025)".to_string(), "male", "zh", true),
+                "zf_001" => ("温柔叙事女声 (zf_001)".to_string(), "female", "zh", true),
+                "zf_002" => ("清亮少女声 (zf_002)".to_string(), "female", "zh", true),
+                "zf_008" => ("知性御姐女声 (zf_008)".to_string(), "female", "zh", true),
+                "zf_018" => ("轻柔细腻女声 (zf_018)".to_string(), "female", "zh", true),
+                "af_maple" => ("English Female (af_maple)".to_string(), "female", "en", true),
+                "af_sol" => ("English Female (af_sol)".to_string(), "female", "en", false),
+                "bf_vale" => ("British Female (bf_vale)".to_string(), "female", "en", false),
+                _ if id.starts_with("zm_") => (format!("中文男声 ({id})"), "male", "zh", false),
+                _ => (format!("中文女声 ({id})"), "female", "zh", false),
+            };
+            VoiceProfile {
+                voice_id: id.to_string(),
+                speaker_sid: sid,
+                display_name,
+                gender: gender.to_string(),
+                language: language.to_string(),
+                recommended,
+            }
+        })
+        .collect()
 }
 
 pub struct KokoroEngine {
@@ -237,8 +299,8 @@ impl KokoroEngine {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             let num_threads = recommended_kokoro_threads();
-            // 在创建 ONNX Runtime 线程池前先降低 nice，使全部工作线程继承 NI=+4
-            lower_android_tts_thread_priority();
+            // 在创建 ONNX Runtime 线程池前先调优线程优先级/QoS，使全部工作线程继承
+            tune_mobile_tts_thread_priority();
 
             let engine = SafeKokoroTts::new(
                 &model_path.to_string_lossy(),
@@ -299,16 +361,28 @@ impl TtsEngine for KokoroEngine {
         let chunks = split_long_text(&cleaned, MAX_TTS_SENTENCE_CHARS);
 
         #[cfg(feature = "sherpa-kokoro")]
-        let mut samples: Vec<f32> = {
-            lower_android_tts_thread_priority();
+        let samples: Vec<f32> = {
+            tune_mobile_tts_thread_priority();
             let mut guard = self.tts.lock();
             let mut merged = Vec::new();
             let total_chunks = chunks.len();
+            // 极低电平舒适底噪（约 -65 dBFS），替代纯数字零切断，让句间气口过渡更自然
+            const COMFORT_NOISE_AMP: f32 = 0.00055;
             for (idx, (_, _, chunk_text)) in chunks.into_iter().enumerate() {
                 let (mut chunk_samples, _sr) = guard
                     .create(&chunk_text, req.speaker_sid, req.speed)
                     .map_err(|e| anyhow!("sherpa-onnx 合成失败: {e}"))?;
-                if total_chunks > 1 {
+                // 温和裁去过长的固定首尾空白（保留 35ms 前 / 85ms 后），缩小短句与长句的语速落差
+                trim_edge_silence(&mut chunk_samples, self.sample_rate, 0.004, 35, 85);
+                if req.enable_denoise {
+                    process_pcm(
+                        &mut chunk_samples,
+                        DspConfig {
+                            sample_rate: self.sample_rate,
+                            ..Default::default()
+                        },
+                    );
+                } else if total_chunks > 1 {
                     apply_cosine_fade(&mut chunk_samples, self.sample_rate, 10.0);
                 }
                 merged.extend_from_slice(&chunk_samples);
@@ -316,26 +390,51 @@ impl TtsEngine for KokoroEngine {
                     let pause_ms = pause_ms_after_chunk(&chunk_text);
                     let silence_len =
                         ((self.sample_rate as u64 * pause_ms as u64) / 1000) as usize;
-                    merged.resize(merged.len() + silence_len, 0.0);
+                    if req.enable_denoise {
+                        let seed = (req.speaker_sid as u64 + 1)
+                            .wrapping_mul(1315423911)
+                            .wrapping_add(idx as u64 * 97);
+                        let pad = generate_comfort_noise(silence_len, COMFORT_NOISE_AMP, seed);
+                        merged.extend_from_slice(&pad);
+                    } else {
+                        merged.resize(merged.len() + silence_len, 0.0);
+                    }
+                }
+            }
+            // 根据原始句尾标点补充动态呼吸留白（省略号/句号/逗号层次分明）
+            let breath_ms = trailing_breath_ms(&req.text);
+            if breath_ms > 0 {
+                let breath_len = ((self.sample_rate as u64 * breath_ms as u64) / 1000) as usize;
+                if req.enable_denoise {
+                    let seed = (req.speaker_sid as u64 + 7)
+                        .wrapping_mul(2654435761)
+                        .wrapping_add(req.text.len() as u64);
+                    let pad = generate_comfort_noise(breath_len, COMFORT_NOISE_AMP, seed);
+                    merged.extend_from_slice(&pad);
+                } else {
+                    merged.resize(merged.len() + breath_len, 0.0);
                 }
             }
             merged
         };
 
         #[cfg(not(feature = "sherpa-kokoro"))]
-        let mut samples: Vec<f32> = {
+        let samples: Vec<f32> = {
             // 未开启 sherpa-kokoro feature 时生成等长静音帧用于链路自测
             let total_chars: usize = chunks.iter().map(|(_, _, c)| c.chars().count()).sum();
             let est_secs = ((total_chars as f32) / (5.0 * req.speed.max(0.5))).clamp(0.4, 8.0);
-            vec![0.0f32; (est_secs * self.sample_rate as f32) as usize]
+            let mut buf = vec![0.0f32; (est_secs * self.sample_rate as f32) as usize];
+            if req.enable_denoise {
+                process_pcm(
+                    &mut buf,
+                    DspConfig {
+                        sample_rate: self.sample_rate,
+                        ..Default::default()
+                    },
+                );
+            }
+            buf
         };
-
-        if req.enable_denoise {
-            process_pcm(&mut samples, DspConfig {
-                sample_rate: self.sample_rate,
-                ..Default::default()
-            });
-        }
 
         let duration_ms = ((samples.len() as f64 / self.sample_rate as f64) * 1000.0).round() as u32;
         let wav_bytes = encode_wav_pcm16(&samples, self.sample_rate);
@@ -353,9 +452,86 @@ mod tests {
 
     #[test]
     fn test_pause_ms_after_chunk() {
-        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了。"), 130);
-        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了，"), 75);
-        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了"), 50);
+        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了。"), 240);
+        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了，"), 120);
+        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了"), 70);
+    }
+
+    #[test]
+    fn test_all_103_kokoro_voices() {
+        let voices = curated_kokoro_v11_voices();
+        assert_eq!(voices.len(), 103);
+        assert_eq!(voices.first().unwrap().voice_id, "af_maple");
+        assert_eq!(voices.first().unwrap().speaker_sid, 0);
+        assert_eq!(voices.last().unwrap().voice_id, "zm_100");
+        assert_eq!(voices.last().unwrap().speaker_sid, 102);
+        let zf001 = voices.iter().find(|v| v.voice_id == "zf_001").unwrap();
+        assert_eq!(zf001.speaker_sid, 3);
+        let zm009 = voices.iter().find(|v| v.voice_id == "zm_009").unwrap();
+        assert_eq!(zm009.speaker_sid, 58);
+    }
+
+    /// 实机模型中文回归评测基准（手动运行）：
+    /// `KOKORO_MODEL_DIR=/path/to/kokoro-multi-lang-v1_1-fp32 cargo test --release --features sherpa-kokoro test_kokoro_regression_benchmark -- --ignored --nocapture`
+    #[cfg(feature = "sherpa-kokoro")]
+    #[test]
+    #[ignore]
+    fn test_kokoro_regression_benchmark() {
+        let dir = std::env::var("KOKORO_MODEL_DIR")
+            .expect("请设置 KOKORO_MODEL_DIR 环境变量");
+        let engine = KokoroEngine::load(&dir).expect("加载 Kokoro 模型失败");
+        let corpus = super::super::dsp::regression_sentences();
+        let mut rtfs = Vec::new();
+        let mut cps_list = Vec::new();
+        let mut rms_list = Vec::new();
+        let mut total_clipped = 0usize;
+
+        println!("| case | dur_ms | synth_ms | rtf | active_rms | peak | clipped | chars/s |");
+        println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for (name, text) in &corpus {
+            let t0 = std::time::Instant::now();
+            let res = engine
+                .synthesize(&SynthesisRequest {
+                    text: (*text).to_string(),
+                    voice_id: "zm_009".to_string(),
+                    speaker_sid: 58,
+                    speed: 1.0,
+                    enable_denoise: true,
+                })
+                .expect("合成失败");
+            let synth_ms = t0.elapsed().as_millis() as f32;
+            let pcm_i16 = &res.wav_bytes[44..];
+            let samples: Vec<f32> = pcm_i16
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+                .collect();
+            let m = super::super::dsp::analyze_pcm(&samples, res.sample_rate, text);
+            let rtf = synth_ms / m.duration_ms.max(1) as f32;
+            rtfs.push(rtf);
+            cps_list.push(m.chars_per_sec);
+            rms_list.push(m.active_rms);
+            total_clipped += m.clipped_samples;
+            println!(
+                "| {name} | {} | {:.0} | {:.3} | {:.4} | {:.4} | {} | {:.2} |",
+                m.duration_ms, synth_ms, rtf, m.active_rms, m.peak, m.clipped_samples, m.chars_per_sec
+            );
+        }
+        let mean = |xs: &[f32]| xs.iter().sum::<f32>() / xs.len().max(1) as f32;
+        let stdev = |xs: &[f32]| {
+            let mu = mean(xs);
+            (xs.iter().map(|x| (x - mu) * (x - mu)).sum::<f32>() / xs.len().max(1) as f32).sqrt()
+        };
+        let cps_mu = mean(&cps_list);
+        let cps_cv = if cps_mu > 0.0 { stdev(&cps_list) / cps_mu } else { 0.0 };
+        println!(
+            "\nSummary: avg_rtf={:.3}, cps_mean={:.2}, cps_cv={:.1}%, active_rms_mean={:.4}, active_rms_std={:.4}, total_clipped={total_clipped}",
+            mean(&rtfs),
+            cps_mu,
+            cps_cv * 100.0,
+            mean(&rms_list),
+            stdev(&rms_list),
+        );
+        assert_eq!(total_clipped, 0, "回归基准检测到削波样本");
     }
 
     #[test]

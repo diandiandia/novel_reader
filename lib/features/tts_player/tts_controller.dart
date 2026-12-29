@@ -12,6 +12,7 @@ import '../../core/database/app_database.dart';
 import '../../core/models/book_models.dart';
 import '../model_manager/model_manager_service.dart';
 import 'kokoro_voices.dart';
+import 'pronunciation_dict.dart';
 import 'qwen3_voices.dart';
 import 'rust_tts_bridge.dart';
 import 'tts_audio_cache.dart';
@@ -492,19 +493,19 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   bool get _preferMemoryAudioSource =>
       Platform.isIOS || Platform.isAndroid || (Platform.isMacOS && kDebugMode);
 
-  /// 移动端（Android / iOS）上将 Kokoro 单句上限收窄至 42 字：
-  /// 实测中短句 RTF 略优于 80 字，且首句起播与续播断流恢复耗时减半。
+  /// 移动端（Android / iOS）上将 Kokoro 单句上限设在 55 字：
+  /// 配合 18~55 字短句合并，减少段间重起调次数，音调与语速更连贯且仍严控峰值内存。
   int get _activeMaxSentenceChars =>
       (Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11
-          ? 42
+          ? 55
           : RuleBasedRoleSplitter.maxSentenceChars;
 
   /// 高低水位迟滞预缓冲预算：
-  /// 移动端 Kokoro 攒满 24s 后停止推理，让大核彻底深睡后再于 10s 水位唤醒补满，
-  /// 避免每播 1 句就频繁升降频造成间歇发热。
+  /// 攒满高水位后停止推理让大核深睡；高热时保持较宽水位（8s/20s）避免频繁唤醒，
+  /// 并在补货句间插入短暂冷却。
   ({int lowMs, int highMs, int maxSegments}) get _prefetchBudget {
     if (state.thermalState.isHighThermalLoad) {
-      return (lowMs: 4000, highMs: 10000, maxSegments: 3);
+      return (lowMs: 8000, highMs: 20000, maxSegments: 6);
     }
     if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
       return (lowMs: 10000, highMs: 24000, maxSegments: 8);
@@ -543,6 +544,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   Future<void> Function()? _onChapterCompleted;
   List<SpeechSegment> _queue = const [];
   Map<String, BookRoleMapping> _roleMap = {};
+  List<BookPronunciation> _pronunciations = const [];
   final Map<int, Future<Uint8List?>> _prefetchCache = {};
   final Set<String> _tempWavPaths = {};
 
@@ -557,6 +559,13 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   final Map<int, int> _enqueuedDurationsMs = {};
   bool _isFillingGapless = false;
   bool _bufferBurstActive = true;
+  bool _pausedByInterruption = false;
+  DateTime? _pausedAt;
+  bool _sleepFadingOut = false;
+  Timer? _fadeTimer;
+  Timer? _sleepFadeStartTimer;
+  final List<String> _iosPerfRing = [];
+  bool _iosPerfFlushInFlight = false;
   StreamSubscription<SequenceState?>? _seqStateSub;
   StreamSubscription<PlayerState>? _completionSub;
   Completer<void>? _completionCompleter;
@@ -613,6 +622,12 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _audioHandler.onSkipNext = skipNext;
     _audioHandler.onSkipPrev = skipPrevious;
     _audioHandler.onInterruptPause = _pauseFromInterruption;
+    _audioHandler.onInterruptResume = _resumeFromInterruption;
+    _pausedByInterruption = false;
+    _pausedAt = null;
+    _cancelFade();
+    _sleepFadingOut = false;
+    unawaited(_player.setVolume(1.0));
     await _player.stop();
     if (nonce != _sessionNonce) return;
 
@@ -632,10 +647,13 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     if (nonce != _sessionNonce) return;
 
     final savedRoles = await AppDatabase.instance.listBookRoles(bookId);
+    final savedPronunciations =
+        await AppDatabase.instance.listBookPronunciations(bookId);
     if (nonce != _sessionNonce) return;
     _roleMap = {
       for (final r in savedRoles.where((e) => e.engineKind == engineKey)) r.roleName: r,
     };
+    _pronunciations = savedPronunciations;
 
     _lastChapterIdx = chapterIdx;
     _lastParagraphs = paragraphs;
@@ -654,8 +672,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       builtQueue = RuleBasedRoleSplitter.mergeShortSegments(
         builtQueue,
         paragraphs,
-        minChars: 12,
-        maxMergedChars: 36,
+        minChars: 18,
+        maxMergedChars: 55,
       );
     }
     _queue = builtQueue;
@@ -709,6 +727,22 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _playCurrent(nonce);
   }
 
+  Future<void> reloadPronunciations(String bookId) async {
+    if (!mounted) return;
+    if (state.activeBookId != null && state.activeBookId != bookId) return;
+    final rules = await AppDatabase.instance.listBookPronunciations(bookId);
+    if (!mounted) return;
+    if (state.activeBookId != null && state.activeBookId != bookId) return;
+    _pronunciations = rules;
+    _prefetchVersion++;
+    _prefetchCache.clear();
+    if (state.isPaused && state.activeBookId == bookId) {
+      _loadedSegIndex = null;
+      _loadedNonce = null;
+      await _resetGaplessPlaylist();
+    }
+  }
+
   Future<void> reloadRoles(String bookId) async {
     if (!mounted) return;
     if (state.activeBookId != null && state.activeBookId != bookId) return;
@@ -750,8 +784,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         rebuilt = RuleBasedRoleSplitter.mergeShortSegments(
           rebuilt,
           _lastParagraphs,
-          minChars: 12,
-          maxMergedChars: 36,
+          minChars: 18,
+          maxMergedChars: 55,
         );
       }
       if (rebuilt.isNotEmpty) {
@@ -826,15 +860,16 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     if (existing != null) return existing;
     final seg = _queue[idx];
     final voice = _resolveVoice(seg);
-    // Qwen3 以 1.0x 原速合成，由播放端 AVPlayer 保音高变速（消除线性重采样变调/发糙）
-    final synthSpeed =
-        state.engine == TtsEngineType.qwen3CustomVoice ? 1.0 : state.speed;
+    // Kokoro 与 Qwen3 均固定以 1.0x 甜点语速合成，由播放端 AVPlayer / ExoPlayer 保音高变速：
+    // 音调/字距更稳，且切换倍速零重合成、直接命中 LRU 缓存。
+    const double synthSpeed = 1.0;
+    final spokenText = applyPronunciations(seg.text, _pronunciations);
     final cacheKey = TtsAudioLruCache.buildKey(
       engineKey: state.engine.engineKey,
       voiceId: voice.voiceId,
       speed: synthSpeed,
       enableDenoise: state.enableDenoise,
-      text: seg.text,
+      text: spokenText,
     );
     final cached = TtsAudioLruCache.shared.get(cacheKey);
     if (cached != null) {
@@ -847,7 +882,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       if (!ready) return null;
       final sw = Stopwatch()..start();
       final bytes = await RustTtsBridge.synthesizeWav(
-        text: seg.text,
+        text: spokenText,
         voiceId: voice.voiceId,
         speakerSid: voice.sid,
         speed: synthSpeed,
@@ -859,10 +894,14 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         if (Platform.isAndroid || Platform.isIOS || kDebugMode) {
           final durMs = TtsAudioLruCache.estimateWavDurationMs(bytes);
           final rtf = durMs > 0 ? sw.elapsedMilliseconds / durMs : 0.0;
-          debugPrint(
-            '[TTS] seg=#$idx chars=${seg.text.length} dur=${durMs}ms '
-            'synth=${sw.elapsedMilliseconds}ms rtf=${rtf.toStringAsFixed(3)}',
-          );
+          final line =
+              '[TTS] seg=#$idx chars=${seg.text.length} dur=${durMs}ms '
+              'synth=${sw.elapsedMilliseconds}ms rtf=${rtf.toStringAsFixed(3)} '
+              'thermal=${state.thermalState.name}';
+          debugPrint(line);
+          if (Platform.isIOS) {
+            _recordIosPerfLine(line);
+          }
         }
       }
       return bytes;
@@ -927,6 +966,18 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
             (aheadCount >= 1 && aheadDurationMs >= budget.highMs)) {
           _bufferBurstActive = false;
           break;
+        }
+        // 高热且缓冲余量仍充足时主动微休眠，让 SoC 降频散热而非背靠背冲刺
+        if (state.thermalState.isHighThermalLoad && aheadDurationMs >= 8000) {
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+          if (!mounted ||
+              nonce != _sessionNonce ||
+              !state.isPlaying ||
+              state.isSwitchingEngine ||
+              _activePlaylistNonce != nonce ||
+              _playlist == null) {
+            break;
+          }
         }
 
         Uint8List? bytes;
@@ -1024,9 +1075,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       initialPosition: Duration.zero,
     );
     if (nonce != _sessionNonce || !state.isPlaying) return;
-    await _player.setSpeed(
-      state.engine == TtsEngineType.qwen3CustomVoice ? state.speed : 1.0,
-    );
+    await _player.setSpeed(state.speed);
     if (nonce != _sessionNonce || !state.isPlaying) return;
     _loadedSegIndex = startIdx;
     _loadedNonce = nonce;
@@ -1146,9 +1195,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
           initialPosition: Duration.zero,
         );
         if (nonce != _sessionNonce || !state.isPlaying) return;
-        await _player.setSpeed(
-          state.engine == TtsEngineType.qwen3CustomVoice ? state.speed : 1.0,
-        );
+        await _player.setSpeed(state.speed);
         if (nonce != _sessionNonce || !state.isPlaying) return;
         _loadedSegIndex = playingIdx;
         _loadedNonce = nonce;
@@ -1220,7 +1267,36 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
   void _pauseFromInterruption() {
     if (!state.isPlaying) return;
-    togglePlayPause();
+    _pausedByInterruption = true;
+    togglePlayPause(fromInterruption: true);
+  }
+
+  void _resumeFromInterruption() {
+    if (!_pausedByInterruption || !state.isPaused) return;
+    _pausedByInterruption = false;
+    togglePlayPause(fromInterruption: true);
+  }
+
+  void _recordIosPerfLine(String line) {
+    final ts = DateTime.now().toIso8601String();
+    _iosPerfRing.add('$ts $line');
+    if (_iosPerfRing.length > 200) {
+      _iosPerfRing.removeRange(0, _iosPerfRing.length - 200);
+    }
+    if (_iosPerfFlushInFlight) return;
+    _iosPerfFlushInFlight = true;
+    final snapshot = _iosPerfRing.join('\n');
+    unawaited(() async {
+      try {
+        final docs = await getApplicationDocumentsDirectory();
+        final file = File(p.join(docs.path, 'tts_perf.log'));
+        await file.writeAsString('$snapshot\n', flush: false);
+      } catch (_) {
+        // 忽略诊断日志写入异常
+      } finally {
+        _iosPerfFlushInFlight = false;
+      }
+    }());
   }
 
   void clearError() {
@@ -1229,11 +1305,46 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     }
   }
 
-  void togglePlayPause() {
+  void _cancelFade() {
+    _fadeTimer?.cancel();
+    _fadeTimer = null;
+  }
+
+  /// 平滑音量渐变（用于恢复播放 300ms 渐入与睡眠定时最后 30s 渐弱）
+  void _rampVolume({
+    required double from,
+    required double to,
+    required Duration duration,
+    int steps = 6,
+  }) {
+    _cancelFade();
+    final safeSteps = steps.clamp(1, 60);
+    final stepMs = (duration.inMilliseconds / safeSteps).round().clamp(16, 2000);
+    int tick = 0;
+    unawaited(_player.setVolume(from.clamp(0.0, 1.0)));
+    _fadeTimer = Timer.periodic(Duration(milliseconds: stepMs), (timer) {
+      tick++;
+      final progress = (tick / safeSteps).clamp(0.0, 1.0);
+      final vol = from + (to - from) * progress;
+      unawaited(_player.setVolume(vol.clamp(0.0, 1.0)));
+      if (tick >= safeSteps || !mounted) {
+        timer.cancel();
+        if (_fadeTimer == timer) _fadeTimer = null;
+      }
+    });
+  }
+
+  void togglePlayPause({bool fromInterruption = false}) {
     if (!state.isActive) return;
+    final resumingFromInterruption = fromInterruption && _pausedByInterruption;
+    if (!fromInterruption) {
+      _pausedByInterruption = false;
+    }
     final seg = state.currentSegment;
     if (state.isPlaying) {
       _fallbackTimer?.cancel();
+      _cancelFade();
+      _pausedAt = DateTime.now();
       _player.pause();
       state = state.copyWith(isPlaying: false, isPaused: true);
       if (seg != null) {
@@ -1245,6 +1356,14 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         );
       }
     } else {
+      final pausedFor = _pausedAt != null
+          ? DateTime.now().difference(_pausedAt!)
+          : Duration.zero;
+      _pausedAt = null;
+      // 智能听觉回溯：暂停超过 10 分钟或从系统来电/闹钟中断恢复时，回退至句首并 300ms 渐入
+      final shouldSmartRewind =
+          resumingFromInterruption || pausedFor >= const Duration(minutes: 10);
+
       state = state.copyWith(isPlaying: true, isPaused: false);
       if (seg != null) {
         _audioHandler.updateNowPlaying(
@@ -1255,16 +1374,40 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
           duration: _player.duration,
         );
       }
-      // 同一句暂停后直接从当前位置续播，避免从头重读
+      // 同一句暂停后直接从当前位置续播（满足智能回溯条件时回到句首渐入）
       if (_loadedSegIndex == _queueIndex &&
           _loadedNonce == _sessionNonce &&
           _player.processingState != ProcessingState.idle &&
           _player.processingState != ProcessingState.completed) {
+        if (shouldSmartRewind) {
+          final curIdx = _player.currentIndex;
+          unawaited(
+            curIdx != null
+                ? _player.seek(Duration.zero, index: curIdx)
+                : _player.seek(Duration.zero),
+          );
+          if (!_sleepFadingOut) {
+            _rampVolume(
+              from: 0.0,
+              to: 1.0,
+              duration: const Duration(milliseconds: 300),
+              steps: 6,
+            );
+          }
+        }
         unawaited(_player.play());
         if (_playlist != null && _activePlaylistNonce == _sessionNonce) {
           unawaited(_fillGaplessBuffer(_sessionNonce));
         }
       } else {
+        if (shouldSmartRewind && !_sleepFadingOut) {
+          _rampVolume(
+            from: 0.0,
+            to: 1.0,
+            duration: const Duration(milliseconds: 300),
+            steps: 6,
+          );
+        }
         _playCurrent(_sessionNonce);
       }
     }
@@ -1303,24 +1446,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   void setSpeed(double speed) {
     final clamped = speed.clamp(0.7, 2.0);
     state = state.copyWith(speed: clamped);
-    if (state.engine == TtsEngineType.qwen3CustomVoice) {
-      // Qwen3 使用播放端保音高变速，无需清空预取队列重合成
-      unawaited(_player.setSpeed(clamped));
-    } else {
-      _prefetchVersion++;
-      _prefetchCache.clear();
-      if (_playlist != null) {
-        _sessionNonce++;
-        _fallbackTimer?.cancel();
-        _cancelPendingCompletion();
-        unawaited(_resetGaplessPlaylist());
-        _loadedSegIndex = null;
-        if (state.isPlaying) {
-          _player.stop();
-          _playCurrent(_sessionNonce);
-        }
-      }
-    }
+    // Kokoro 与 Qwen3 统一由播放端保音高变速，无需清空预取队列或重合成
+    unawaited(_player.setSpeed(clamped));
   }
 
   Future<bool> setEngine(TtsEngineType engine, {String? bookId}) async {
@@ -1429,18 +1556,42 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   }
 
   void setStopAfterCurrentChapter(bool enabled) {
-    _sleepTimer?.cancel();
+    _cancelSleepTimersAndRestoreVolume();
     state = state.copyWith(stopAfterCurrentChapter: enabled, clearSleepTimer: true);
   }
 
-  void setSleepTimer(int? minutes) {
+  void _cancelSleepTimersAndRestoreVolume() {
     _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepFadeStartTimer?.cancel();
+    _sleepFadeStartTimer = null;
+    if (_sleepFadingOut) {
+      _sleepFadingOut = false;
+      _cancelFade();
+      unawaited(_player.setVolume(1.0));
+    }
+  }
+
+  void setSleepTimer(int? minutes) {
+    _cancelSleepTimersAndRestoreVolume();
     if (minutes == null) {
       state = state.copyWith(clearSleepTimer: true);
       return;
     }
+    final totalDuration = Duration(minutes: minutes);
+    const fadeWindow = Duration(seconds: 30);
     state = state.copyWith(sleepTimerMinutes: minutes);
-    _sleepTimer = Timer(Duration(minutes: minutes), stop);
+    if (totalDuration > fadeWindow) {
+      _sleepFadeStartTimer = Timer(totalDuration - fadeWindow, () {
+        if (!mounted || !state.isActive) return;
+        _sleepFadingOut = true;
+        _rampVolume(from: 1.0, to: 0.0, duration: fadeWindow, steps: 30);
+      });
+    } else {
+      _sleepFadingOut = true;
+      _rampVolume(from: 1.0, to: 0.0, duration: totalDuration, steps: 15);
+    }
+    _sleepTimer = Timer(totalDuration, stop);
   }
 
   void stopIfBook(String bookId) {
@@ -1454,11 +1605,15 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     // 先递增 _sessionNonce，阻止取消 completion 后旧 _playCurrent 误触发下一句
     _sessionNonce++;
     _fallbackTimer?.cancel();
-    _sleepTimer?.cancel();
+    _cancelSleepTimersAndRestoreVolume();
+    _cancelFade();
+    _pausedAt = null;
+    unawaited(_player.setVolume(1.0));
     _cancelPendingCompletion();
     unawaited(_resetGaplessPlaylist());
     _loadedSegIndex = null;
     _loadedNonce = null;
+    _pausedByInterruption = false;
     _audioHandler.stop();
     _prefetchCache.clear();
     state = state.copyWith(
@@ -1513,6 +1668,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _thermalSub?.cancel();
     _fallbackTimer?.cancel();
     _sleepTimer?.cancel();
+    _sleepFadeStartTimer?.cancel();
+    _cancelFade();
     _cancelPendingCompletion();
     _seqStateSub?.cancel();
     _idleUnloadTimer?.cancel();
