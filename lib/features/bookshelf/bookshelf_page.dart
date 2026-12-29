@@ -4,13 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/database/app_database.dart';
+import '../../core/i18n/app_locale.dart';
 import '../../core/models/book_models.dart';
 import '../../core/parser/book_parser.dart';
 import '../../core/parser/demo_novel.dart';
 import '../../core/platform/interaction_mode.dart';
 import '../../core/theme/reader_theme.dart';
-import '../model_manager/model_manager_page.dart';
 import '../reader/reader_page.dart';
+import '../settings/settings_page.dart';
 import '../tts_player/tts_controller.dart';
 
 enum BookshelfSortMode { recent, title, progress }
@@ -24,6 +25,17 @@ extension BookshelfSortModeExt on BookshelfSortMode {
         return '书名排序';
       case BookshelfSortMode.progress:
         return '阅读进度';
+    }
+  }
+
+  String labelFor(AppStrings s) {
+    switch (this) {
+      case BookshelfSortMode.recent:
+        return s.t('最近阅读', 'Recent');
+      case BookshelfSortMode.title:
+        return s.t('书名排序', 'Title');
+      case BookshelfSortMode.progress:
+        return s.t('阅读进度', 'Progress');
     }
   }
 }
@@ -144,16 +156,23 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
           .insertBookWithChapters(parsed.book, parsed.chapters);
       await _loadBooks();
       if (mounted) {
+        final s = ref.read(appStringsProvider);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content: Text(
-                  '已导入《${parsed.book.title}》（共 ${parsed.chapters.length} 章）')),
+            content: Text(
+              s.t(
+                '已导入《${parsed.book.title}》（共 ${parsed.chapters.length} 章）',
+                'Imported "${parsed.book.title}" (${parsed.chapters.length} chapters)',
+              ),
+            ),
+          ),
         );
       }
     } catch (e) {
       if (mounted) {
+        final s = ref.read(appStringsProvider);
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('导入失败：$e')),
+          SnackBar(content: Text(s.t('导入失败：$e', 'Import failed: $e'))),
         );
       }
     }
@@ -170,16 +189,25 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
     await AppDatabase.instance.updateBookProgress(book.id, 0, 0, 0);
     await _loadBooks();
     if (mounted) {
+      final s = ref.read(appStringsProvider);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已重置《${book.title}》阅读进度')),
+        SnackBar(
+          content: Text(
+            s.t(
+              '已重置《${book.title}》阅读进度',
+              'Reset progress for "${book.title}"',
+            ),
+          ),
+        ),
       );
     }
   }
 
   Future<void> _editBookInfo(Book book) async {
+    final s = ref.read(appStringsProvider);
     final result = await showDialog<({String title, String author})>(
       context: context,
-      builder: (ctx) => _EditBookInfoDialog(book: book),
+      builder: (ctx) => _EditBookInfoDialog(book: book, s: s),
     );
     if (result == null) return;
     await AppDatabase.instance.updateBookMetadata(
@@ -190,22 +218,32 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
     await _loadBooks();
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已更新《${result.title}》信息')),
+        SnackBar(
+          content: Text(
+            s.t('已更新《${result.title}》信息', 'Updated "${result.title}"'),
+          ),
+        ),
       );
     }
   }
 
   Future<void> _deleteBook(Book book) async {
+    final s = ref.read(appStringsProvider);
     final colorScheme = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('移除书籍'),
-        content: Text('确定从书架移除《${book.title}》吗？'),
+        title: Text(s.t('移除书籍', 'Remove Book')),
+        content: Text(
+          s.t(
+            '确定从书架移除《${book.title}》吗？',
+            'Remove "${book.title}" from your library?',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+            child: Text(s.t('取消', 'Cancel')),
           ),
           FilledButton(
             style: FilledButton.styleFrom(
@@ -213,7 +251,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
               foregroundColor: colorScheme.onError,
             ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('移除'),
+            child: Text(s.t('移除', 'Remove')),
           ),
         ],
       ),
@@ -243,6 +281,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
   }
 
   Future<void> _showBookContextMenu(Book book, Offset globalPosition) async {
+    final s = ref.read(appStringsProvider);
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
     final selected = await showMenu<String>(
@@ -252,33 +291,33 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
         Offset.zero & overlay.size,
       ),
       items: [
-        const PopupMenuItem(
+        PopupMenuItem(
           value: 'open',
           child: Row(
             children: [
-              Icon(Icons.menu_book_rounded, size: 18),
-              SizedBox(width: 10),
-              Text('打开阅读'),
+              const Icon(Icons.menu_book_rounded, size: 18),
+              const SizedBox(width: 10),
+              Text(s.t('打开阅读', 'Open')),
             ],
           ),
         ),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: 'edit',
           child: Row(
             children: [
-              Icon(Icons.edit_outlined, size: 18),
-              SizedBox(width: 10),
-              Text('详情与编辑'),
+              const Icon(Icons.edit_outlined, size: 18),
+              const SizedBox(width: 10),
+              Text(s.t('详情与编辑', 'Details & Edit')),
             ],
           ),
         ),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: 'reset',
           child: Row(
             children: [
-              Icon(Icons.restart_alt_rounded, size: 18),
-              SizedBox(width: 10),
-              Text('重置阅读进度'),
+              const Icon(Icons.restart_alt_rounded, size: 18),
+              const SizedBox(width: 10),
+              Text(s.t('重置阅读进度', 'Reset Progress')),
             ],
           ),
         ),
@@ -294,7 +333,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
               ),
               const SizedBox(width: 10),
               Text(
-                '从书架移除',
+                s.t('从书架移除', 'Remove'),
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ],
@@ -308,6 +347,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
   }
 
   Future<void> _showBookActionSheet(Book book) async {
+    final s = ref.read(appStringsProvider);
     final palette = ref.read(readerSettingsProvider).theme.palette;
     final selected = await showModalBottomSheet<String>(
       context: context,
@@ -334,7 +374,10 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${book.author} · ${book.format.name.toUpperCase()} · ${book.totalChapters} 章',
+                    s.t(
+                      '${book.author} · ${book.format.name.toUpperCase()} · ${book.totalChapters} 章',
+                      '${book.author} · ${book.format.name.toUpperCase()} · ${book.totalChapters} chapters',
+                    ),
                     style: TextStyle(
                       fontSize: 12,
                       color: palette.secondaryText,
@@ -346,17 +389,17 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.menu_book_rounded),
-              title: const Text('打开阅读'),
+              title: Text(s.t('打开阅读', 'Open')),
               onTap: () => Navigator.pop(ctx, 'open'),
             ),
             ListTile(
               leading: const Icon(Icons.edit_outlined),
-              title: const Text('详情与编辑'),
+              title: Text(s.t('详情与编辑', 'Details & Edit')),
               onTap: () => Navigator.pop(ctx, 'edit'),
             ),
             ListTile(
               leading: const Icon(Icons.restart_alt_rounded),
-              title: const Text('重置阅读进度'),
+              title: Text(s.t('重置阅读进度', 'Reset Progress')),
               onTap: () => Navigator.pop(ctx, 'reset'),
             ),
             ListTile(
@@ -365,7 +408,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                 color: Theme.of(ctx).colorScheme.error,
               ),
               title: Text(
-                '从书架移除',
+                s.t('从书架移除', 'Remove'),
                 style: TextStyle(color: Theme.of(ctx).colorScheme.error),
               ),
               onTap: () => Navigator.pop(ctx, 'delete'),
@@ -398,6 +441,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(readerSettingsProvider);
+    final s = ref.watch(appStringsProvider);
     final palette = settings.theme.palette;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isCompact = UiBreakpoints.isCompact(screenWidth);
@@ -411,7 +455,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
         appBar: AppBar(
           titleSpacing: Platform.isMacOS ? 76 : NavigationToolbar.kMiddleSpacing,
           title: Text(
-            '书架',
+            s.t('书架', 'Library'),
             style: TextStyle(
               fontSize: 24,
               fontWeight: FontWeight.w700,
@@ -421,14 +465,19 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
           ),
           actions: [
             IconButton(
-              tooltip: _showSearch ? '收起搜索' : '搜索书架',
+              tooltip: _showSearch
+                  ? s.t('收起搜索', 'Hide Search')
+                  : s.t('搜索书架', 'Search Library'),
               icon: Icon(_showSearch
                   ? Icons.search_off_rounded
                   : Icons.search_rounded),
               onPressed: _toggleSearch,
             ),
             PopupMenuButton<BookshelfSortMode>(
-              tooltip: '排序方式（当前：${_sortMode.label}）',
+              tooltip: s.t(
+                '排序方式（当前：${_sortMode.labelFor(s)}）',
+                'Sort (${_sortMode.labelFor(s)})',
+              ),
               icon: const Icon(Icons.sort_rounded),
               onSelected: _setSortMode,
               itemBuilder: (_) => [
@@ -443,31 +492,19 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                         else
                           const SizedBox(width: 16),
                         const SizedBox(width: 8),
-                        Text(mode.label),
+                        Text(mode.labelFor(s)),
                       ],
                     ),
                   ),
               ],
             ),
             IconButton(
-              tooltip: '本地语音模型中心',
-              icon: const Icon(Icons.downloading_rounded),
+              tooltip: s.t('系统设置', 'Settings'),
+              icon: const Icon(Icons.settings_outlined),
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                    builder: (_) => const ModelManagerPage()),
+                    builder: (_) => const SettingsPage()),
               ),
-            ),
-            IconButton(
-              tooltip: settings.theme == ReaderThemeMode.night
-                  ? '切回浅色主题（${settings.lastLightTheme.palette.label}）'
-                  : '切换深色模式',
-              icon: Icon(
-                settings.theme == ReaderThemeMode.night
-                    ? Icons.light_mode_outlined
-                    : Icons.dark_mode_outlined,
-              ),
-              onPressed: () =>
-                  ref.read(readerSettingsProvider.notifier).toggleNightMode(),
             ),
             if (!isCompact)
               Padding(
@@ -475,7 +512,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                 child: FilledButton.tonalIcon(
                   onPressed: _importBook,
                   icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text('导入 TXT / EPUB'),
+                  label: Text(s.t('导入 TXT / EPUB', 'Import TXT / EPUB')),
                 ),
               )
             else
@@ -486,7 +523,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
             ? FloatingActionButton.extended(
                 onPressed: _importBook,
                 icon: const Icon(Icons.add_rounded),
-                label: const Text('导入'),
+                label: Text(s.t('导入', 'Import')),
               )
             : null,
         body: _loading
@@ -500,11 +537,11 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                         controller: _searchController,
                         focusNode: _searchFocusNode,
                         decoration: InputDecoration(
-                          hintText: '搜索书名、作者或格式…',
+                          hintText: s.t('搜索书名、作者或格式…', 'Search title, author, or format…'),
                           prefixIcon: const Icon(Icons.search_rounded, size: 20),
                           suffixIcon: _searchQuery.isNotEmpty
                               ? IconButton(
-                                  tooltip: '清除',
+                                  tooltip: s.t('清除', 'Clear'),
                                   icon: const Icon(Icons.clear_rounded, size: 18),
                                   onPressed: () {
                                     _searchController.clear();
@@ -544,8 +581,11 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                                 const SizedBox(height: 12),
                                 Text(
                                   _searchQuery.isNotEmpty
-                                      ? '未找到匹配“$_searchQuery”的书籍'
-                                      : '书架空空如也',
+                                      ? s.t(
+                                          '未找到匹配“$_searchQuery”的书籍',
+                                          'No books match "$_searchQuery"',
+                                        )
+                                      : s.t('书架空空如也', 'Your library is empty'),
                                   style: TextStyle(
                                     fontSize: 15,
                                     color: palette.secondaryText,
@@ -557,7 +597,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                                     onPressed: _importBook,
                                     icon:
                                         const Icon(Icons.add_rounded, size: 18),
-                                    label: const Text('导入第一本书'),
+                                    label: Text(s.t('导入第一本书', 'Import Your First Book')),
                                   )
                                 else
                                   TextButton(
@@ -565,7 +605,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
                                       _searchController.clear();
                                       setState(() => _searchQuery = '');
                                     },
-                                    child: const Text('清除筛选'),
+                                    child: Text(s.t('清除筛选', 'Clear Filter')),
                                   ),
                               ],
                             ),
@@ -621,7 +661,8 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> {
 
 class _EditBookInfoDialog extends StatefulWidget {
   final Book book;
-  const _EditBookInfoDialog({required this.book});
+  final AppStrings s;
+  const _EditBookInfoDialog({required this.book, required this.s});
 
   @override
   State<_EditBookInfoDialog> createState() => _EditBookInfoDialogState();
@@ -647,9 +688,10 @@ class _EditBookInfoDialogState extends State<_EditBookInfoDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final s = widget.s;
     final percent = (widget.book.progress * 100).round();
     return AlertDialog(
-      title: const Text('书籍详情与编辑'),
+      title: Text(s.t('书籍详情与编辑', 'Book Details & Edit')),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
         child: Column(
@@ -658,24 +700,27 @@ class _EditBookInfoDialogState extends State<_EditBookInfoDialog> {
           children: [
             TextField(
               controller: _titleCtrl,
-              decoration: const InputDecoration(
-                labelText: '书名',
-                border: OutlineInputBorder(),
+              decoration: InputDecoration(
+                labelText: s.t('书名', 'Title'),
+                border: const OutlineInputBorder(),
                 isDense: true,
               ),
             ),
             const SizedBox(height: 12),
             TextField(
               controller: _authorCtrl,
-              decoration: const InputDecoration(
-                labelText: '作者',
-                border: OutlineInputBorder(),
+              decoration: InputDecoration(
+                labelText: s.t('作者', 'Author'),
+                border: const OutlineInputBorder(),
                 isDense: true,
               ),
             ),
             const SizedBox(height: 12),
             Text(
-              '格式：${widget.book.format.name.toUpperCase()} · 共 ${widget.book.totalChapters} 章 · 进度 $percent%',
+              s.t(
+                '格式：${widget.book.format.name.toUpperCase()} · 共 ${widget.book.totalChapters} 章 · 进度 $percent%',
+                'Format: ${widget.book.format.name.toUpperCase()} · ${widget.book.totalChapters} chapters · $percent%',
+              ),
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 4),
@@ -691,7 +736,7 @@ class _EditBookInfoDialogState extends State<_EditBookInfoDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
+          child: Text(s.t('取消', 'Cancel')),
         ),
         FilledButton(
           onPressed: () {
@@ -702,7 +747,7 @@ class _EditBookInfoDialogState extends State<_EditBookInfoDialog> {
               (title: title, author: _authorCtrl.text.trim()),
             );
           },
-          child: const Text('保存'),
+          child: Text(s.t('保存', 'Save')),
         ),
       ],
     );

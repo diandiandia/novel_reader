@@ -5,7 +5,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'core/i18n/app_locale.dart';
 import 'core/platform/audio_handler.dart';
+import 'core/theme/reader_fonts.dart';
 import 'core/theme/reader_theme.dart';
 import 'features/bookshelf/bookshelf_page.dart';
 import 'features/tts_player/rust_tts_bridge.dart';
@@ -82,6 +84,18 @@ class _NovelReaderAppState extends ConsumerState<NovelReaderApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 预加载用户已导入的自定义阅读字体并同步刷新排版度量
+    ref.read(customFontProvider.notifier).ensureLoaded().then((_) {
+      if (!mounted) return;
+      final customState = ref.read(customFontProvider);
+      final currentFontId = ref.read(readerSettingsProvider).fontId;
+      if (currentFontId.startsWith('custom_') &&
+          !customState.fonts.any((f) => f.id == currentFontId)) {
+        ref.read(readerSettingsProvider.notifier).setFontId(ReaderFonts.systemFontId);
+      } else if (customState.fonts.isNotEmpty) {
+        ref.read(readerSettingsProvider.notifier).bumpFontRevision();
+      }
+    });
   }
 
   @override
@@ -104,10 +118,12 @@ class _NovelReaderAppState extends ConsumerState<NovelReaderApp>
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(readerSettingsProvider);
+    final s = ref.watch(appStringsProvider);
     final palette = settings.theme.palette;
 
     return MaterialApp(
-      title: '静阅 · Novel Reader',
+      title: s.appTitle,
+      locale: s.isEn ? const Locale('en') : const Locale('zh', 'CN'),
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,

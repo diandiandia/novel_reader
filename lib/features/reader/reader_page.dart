@@ -10,13 +10,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 import '../../core/database/app_database.dart';
+import '../../core/i18n/app_locale.dart';
 import '../../core/models/book_models.dart';
 import '../../core/platform/interaction_mode.dart';
 import '../../core/platform/screen_awake.dart';
 import '../../core/platform/system_dictionary.dart';
+import '../../core/theme/reader_fonts.dart';
 import '../../core/theme/reader_theme.dart';
 import '../model_manager/model_manager_page.dart';
 import '../model_manager/model_manager_service.dart';
+import '../settings/settings_page.dart';
 import '../tts_player/role_voice_sheet.dart';
 import '../tts_player/tts_controller.dart';
 import 'pagination/pagination_engine.dart';
@@ -99,7 +102,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   double _ttsOrbDragDx = 0.0;
   double _measuredBottomBarHeight = 120.0;
   int? _chapterSliderPreviewIdx;
-  int? _hoveredParagraphIdx;
   bool _isDualColumn = false;
   double _centerGapWidth = 57.0;
   bool _followTtsPage = true;
@@ -147,7 +149,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   static const Duration _chromeAutoHideDuration = Duration(seconds: 4);
   static const Duration _ttsAutoCollapseDuration = Duration(milliseconds: 4500);
   static const double _tocSidebarWidth = 312.0;
-  static const double _hoverGutterWidth = 26.0;
 
   double get _macTitlebarClearance => Platform.isMacOS ? 26.0 : 0.0;
 
@@ -989,12 +990,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     required VoidCallback onDismiss,
     VoidCallback? onAnnotationsChanged,
   }) {
+    final s = ref.watch(appStringsProvider);
     return DefaultTabController(
       length: 3,
       child: Column(
         children: [
-          const TabBar(
-            tabs: [Tab(text: '目录'), Tab(text: '书签'), Tab(text: '划线与笔记')],
+          TabBar(
+            tabs: [
+              Tab(text: s.t('目录', 'Chapters')),
+              Tab(text: s.t('书签', 'Bookmarks')),
+              Tab(text: s.t('划线与笔记', 'Highlights')),
+            ],
           ),
           Expanded(
             child: TabBarView(
@@ -1082,7 +1088,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                             ),
                           ),
                           IconButton(
-                            tooltip: '关闭目录',
+                            tooltip: ref.watch(appStringsProvider).t('关闭目录', 'Close Chapters'),
                             icon: const Icon(Icons.close_rounded, size: 18),
                             onPressed: () =>
                                 setState(() => _showTocSidebar = false),
@@ -1145,9 +1151,52 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
 
   Widget _buildTypographyContent({bool showCloseButton = false, VoidCallback? onClose}) {
     return Consumer(
-      builder: (_, ref, __) {
+      builder: (panelCtx, ref, __) {
         final settings = ref.watch(readerSettingsProvider);
         final notifier = ref.read(readerSettingsProvider.notifier);
+        final s = ref.watch(appStringsProvider);
+        final customFontState = ref.watch(customFontProvider);
+        final palette = settings.theme.palette;
+        final allFonts = [
+          ...ReaderFonts.builtinFonts,
+          ...customFontState.fonts,
+        ];
+        String themeLabel(ReaderThemeMode mode) {
+          switch (mode) {
+            case ReaderThemeMode.day:
+              return s.t('纯白', 'Day');
+            case ReaderThemeMode.sepia:
+              return s.t('暖宣纸', 'Sepia');
+            case ReaderThemeMode.sage:
+              return s.t('雾灰绿', 'Sage');
+            case ReaderThemeMode.night:
+              return s.t('深邃墨黑', 'Night');
+          }
+        }
+        String transitionLabel(PageTransitionStyle st) {
+          switch (st) {
+            case PageTransitionStyle.none:
+              return s.t('无动画', 'None');
+            case PageTransitionStyle.fade:
+              return s.t('柔光淡入', 'Fade');
+            case PageTransitionStyle.slide:
+              return s.t('滑动翻页', 'Slide');
+          }
+        }
+        String keepAwakeLabel(ScreenKeepAwakeMode m) {
+          switch (m) {
+            case ScreenKeepAwakeMode.system:
+              return s.t('跟随系统', 'System');
+            case ScreenKeepAwakeMode.min3:
+              return s.t('3 分钟', '3 min');
+            case ScreenKeepAwakeMode.min5:
+              return s.t('5 分钟', '5 min');
+            case ScreenKeepAwakeMode.min10:
+              return s.t('10 分钟', '10 min');
+            case ScreenKeepAwakeMode.always:
+              return s.t('常亮', 'Always');
+          }
+        }
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(
             20,
@@ -1162,15 +1211,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               if (showCloseButton) ...[
                 Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Text(
-                        '排版与主题',
-                        style: TextStyle(
+                        s.t('排版与主题', 'Layout & Theme'),
+                        style: const TextStyle(
                             fontSize: 16, fontWeight: FontWeight.w600),
                       ),
                     ),
                     IconButton(
-                      tooltip: '关闭',
+                      tooltip: s.t('关闭', 'Close'),
                       icon: const Icon(Icons.close_rounded, size: 18),
                       onPressed: onClose,
                     ),
@@ -1178,8 +1227,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 ),
                 const SizedBox(height: 8),
               ],
-              const Text('护眼主题',
-                  style: TextStyle(fontWeight: FontWeight.w600)),
+              Text(s.t('护眼主题', 'Theme'),
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
               const SizedBox(height: 10),
               Row(
                 children: ReaderThemeMode.values.map((mode) {
@@ -1203,7 +1252,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                           ),
                           alignment: Alignment.center,
                           child: Text(
-                            p.label,
+                            themeLabel(mode),
                             style: TextStyle(
                                 fontSize: 12, color: p.primaryText),
                           ),
@@ -1216,7 +1265,53 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               const SizedBox(height: 16),
               Row(
                 children: [
-                  const Text('字号'),
+                  Text(s.t('阅读字体', 'Font'),
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  const Spacer(),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 2),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () {
+                      Navigator.of(panelCtx).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              const SettingsPage(scrollToFonts: true),
+                        ),
+                      );
+                    },
+                    child: Text(
+                      s.t('管理', 'Manage'),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: palette.accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final font in allFonts)
+                    _buildFontOptionChip(
+                      font: font,
+                      selected: settings.fontId == font.id,
+                      palette: palette,
+                      onTap: () => notifier.setFontId(font.id),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Text(s.t('字号', 'Size')),
                   Expanded(
                     child: Slider(
                       value: settings.fontSize,
@@ -1238,7 +1333,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               ),
               Row(
                 children: [
-                  const Text('行距'),
+                  Text(s.t('行距', 'Line')),
                   Expanded(
                     child: Slider(
                       value: settings.lineHeight,
@@ -1259,15 +1354,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 ],
               ),
               const SizedBox(height: 10),
-              const Text('翻页动画',
-                  style: TextStyle(fontWeight: FontWeight.w600)),
+              Text(s.t('翻页动画', 'Page Transition'),
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
               const SizedBox(height: 8),
               SizedBox(
                 width: double.infinity,
                 child: SegmentedButton<PageTransitionStyle>(
                   segments: [
-                    for (final s in PageTransitionStyle.values)
-                      ButtonSegment(value: s, label: Text(s.label)),
+                    for (final st in PageTransitionStyle.values)
+                      ButtonSegment(value: st, label: Text(transitionLabel(st))),
                   ],
                   selected: {settings.pageTransition},
                   onSelectionChanged: (sel) =>
@@ -1277,22 +1372,22 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               const SizedBox(height: 10),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('段首两字缩进'),
+                title: Text(s.t('段首两字缩进', 'First-line Indent')),
                 value: settings.firstLineIndent,
                 onChanged: notifier.setFirstLineIndent,
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('宽屏双栏分页'),
+                title: Text(s.t('宽屏双栏分页', 'Dual Columns on Wide Screens')),
                 value: settings.dualColumnOnWide,
                 onChanged: notifier.setDualColumnOnWide,
               ),
               const SizedBox(height: 10),
-              const Text('阅读常亮',
-                  style: TextStyle(fontWeight: FontWeight.w600)),
+              Text(s.t('阅读常亮', 'Keep Screen Awake'),
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
               const SizedBox(height: 4),
               Text(
-                '无翻页/操作超时后自动恢复系统熄屏',
+                s.t('无翻页/操作超时后自动恢复系统熄屏', 'Restores system sleep after inactivity'),
                 style: TextStyle(
                   fontSize: 12,
                   color: settings.theme.palette.secondaryText,
@@ -1305,7 +1400,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 children: [
                   for (final m in ScreenKeepAwakeMode.values)
                     ChoiceChip(
-                      label: Text(m.label),
+                      label: Text(keepAwakeLabel(m)),
                       selected: settings.keepAwakeMode == m,
                       onSelected: (_) {
                         notifier.setKeepAwakeMode(m);
@@ -1318,6 +1413,46 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           ),
         );
       },
+    );
+  }
+
+  Widget _buildFontOptionChip({
+    required ReaderFontOption font,
+    required bool selected,
+    required ReaderPalette palette,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: selected
+          ? palette.accent.withValues(alpha: 0.14)
+          : palette.background,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? palette.accent : palette.divider,
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+          child: Text(
+            font.label,
+            style: TextStyle(
+              fontFamily: font.primaryFamily,
+              fontFamilyFallback: font.fallbackFamilies.isEmpty
+                  ? null
+                  : font.fallbackFamilies,
+              fontSize: 13,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected ? palette.accent : palette.primaryText,
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -2545,10 +2680,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     ReaderSettings settings,
     TtsPlaybackState tts,
   ) {
-    final showHoverGutter =
-        UiBreakpoints.isExpanded(MediaQuery.sizeOf(context).width) ||
-            MediaQuery.sizeOf(context).width >= 560;
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: page.slices.asMap().entries.map((entry) {
@@ -2584,7 +2715,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
             tts.currentSegment!.chapterIdx == _chapterIdx &&
             tts.currentSegment!.paragraphIdx == slice.paragraphIdx;
 
-        final isHovered = _hoveredParagraphIdx == slice.paragraphIdx;
         final ttsSpan = _ttsSpanHighlight(
             slice, settings, tts.currentSegment, palette.accent);
 
@@ -2631,16 +2761,24 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
             ),
           ),
           child: _SelectableTextSlice(
-            text: slice.text,
-            style: TextStyle(
-              fontSize: slice.isHeading
-                  ? settings.fontSize * 1.35
-                  : settings.fontSize,
-              fontWeight:
-                  slice.isHeading ? FontWeight.w600 : FontWeight.w400,
-              height: slice.isHeading ? 1.45 : settings.lineHeight,
-              color: palette.primaryText,
+            key: ValueKey(
+              'slice_${slice.paragraphIdx}_${slice.startChar}_${settings.fontId}_${settings.fontRevision}',
             ),
+            text: slice.text,
+            style: (() {
+              final fontSpec = ReaderFonts.resolve(settings.fontId);
+              return TextStyle(
+                fontFamily: fontSpec.family,
+                fontFamilyFallback: fontSpec.fallback,
+                fontSize: slice.isHeading
+                    ? settings.fontSize * 1.35
+                    : settings.fontSize,
+                fontWeight:
+                    slice.isHeading ? FontWeight.w600 : FontWeight.w400,
+                height: slice.isHeading ? 1.45 : settings.lineHeight,
+                color: palette.primaryText,
+              );
+            })(),
             highlights: [
               ..._highlightsForSlice(slice, settings),
               if (ttsSpan != null) ttsSpan,
@@ -2672,59 +2810,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           ),
         );
 
-        final ttsActiveForBook =
-            tts.isActive && tts.activeBookId == widget.book.id;
-        return MouseRegion(
-          onEnter: (e) {
-            if (isPrecisionPointer(e.kind)) {
-              setState(() => _hoveredParagraphIdx = slice.paragraphIdx);
-            }
-          },
-          onExit: (_) {
-            if (_hoveredParagraphIdx == slice.paragraphIdx) {
-              setState(() => _hoveredParagraphIdx = null);
-            }
-          },
-          child: GestureDetector(
-            onSecondaryTapDown: (d) =>
-                _showParagraphActions(slice, anchor: d.globalPosition),
-            // 纯净阅读模式下不响应双击/单击起播，只有点击底栏「朗读」或长按菜单「从此处朗读」才进入朗读模式
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                paragraphBox,
-                if (ttsActiveForBook &&
-                    showHoverGutter &&
-                    !slice.isHeading &&
-                    isHovered)
-                  Positioned(
-                    left: -_hoverGutterWidth,
-                    top: 0,
-                    bottom: 0,
-                    width: _hoverGutterWidth + 4,
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Tooltip(
-                          message: '从此处朗读',
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(12),
-                            onTap: () =>
-                                _startTtsAtParagraph(slice.paragraphIdx),
-                            child: Icon(
-                              Icons.play_circle_outline_rounded,
-                              size: 20,
-                              color: palette.accent.withValues(alpha: 0.85),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+        return GestureDetector(
+          onSecondaryTapDown: (d) =>
+              _showParagraphActions(slice, anchor: d.globalPosition),
+          // 去掉句前悬停播放图标，保持正文纯净；可通过右键或长按菜单选择「从此处朗读」
+          child: paragraphBox,
         );
       }).toList(),
     );
@@ -2794,12 +2884,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                     ),
                   ),
                   IconButton(
-                    tooltip: '搜索本章 / 全书 (Cmd/Ctrl+F)',
+                    tooltip: ref.watch(appStringsProvider).t(
+                      '搜索本章 / 全书 (Cmd/Ctrl+F)',
+                      'Search Chapter / Book (Cmd/Ctrl+F)',
+                    ),
                     icon: const Icon(Icons.search_rounded, size: 21),
                     onPressed: _openInChapterSearch,
                   ),
                   IconButton(
-                    tooltip: _isCurrentPageBookmarked ? '移除书签' : '添加书签',
+                    tooltip: _isCurrentPageBookmarked
+                        ? ref.watch(appStringsProvider).t('移除书签', 'Remove Bookmark')
+                        : ref.watch(appStringsProvider).t('添加书签', 'Add Bookmark'),
                     icon: Icon(
                       _isCurrentPageBookmarked
                           ? Icons.bookmark_rounded
@@ -2879,6 +2974,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
           configChanged = true;
           notifier.reloadRoles(widget.book.id);
         },
+        strings: ref.read(appStringsProvider),
       );
     } finally {
       if (mounted) {
@@ -2941,8 +3037,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                                     _scheduleChromeAutoHide();
                                   }
                                 : null,
-                            child: const Text('上一章',
-                                style: TextStyle(fontSize: 12)),
+                            child: Text(
+                              ref.watch(appStringsProvider).t('上一章', 'Prev'),
+                              style: const TextStyle(fontSize: 12),
+                            ),
                           ),
                           Expanded(
                             child: Slider(
@@ -2950,7 +3048,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                               min: 0,
                               max: (widget.book.totalChapters - 1).toDouble(),
                               divisions: widget.book.totalChapters - 1,
-                              label: '第 ${displayChapterIdx + 1} 章',
+                              label: ref.watch(appStringsProvider).t(
+                                '第 ${displayChapterIdx + 1} 章',
+                                'Chapter ${displayChapterIdx + 1}',
+                              ),
                               onChangeStart: (_) =>
                                   _chromeAutoHideTimer?.cancel(),
                               onChanged: (v) => setState(
@@ -2985,8 +3086,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                                         _scheduleChromeAutoHide();
                                       }
                                     : null,
-                            child: const Text('下一章',
-                                style: TextStyle(fontSize: 12)),
+                            child: Text(
+                              ref.watch(appStringsProvider).t('下一章', 'Next'),
+                              style: const TextStyle(fontSize: 12),
+                            ),
                           ),
                         ],
                       ),
@@ -2995,12 +3098,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                       children: [
                         _BottomAction(
                           icon: Icons.format_list_bulleted_rounded,
-                          label: '目录/笔记',
+                          label: ref.watch(appStringsProvider).t('目录/笔记', 'TOC'),
                           onTap: _openTocAndNotesDrawer,
                         ),
                         _BottomAction(
                           icon: Icons.headphones_rounded,
-                          label: '朗读',
+                          label: ref.watch(appStringsProvider).t('朗读', 'Listen'),
                           onTap: () {
                             final tts = ref.read(ttsControllerProvider);
                             final page = _pages.isNotEmpty
@@ -3023,12 +3126,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         ),
                         _BottomAction(
                           icon: Icons.record_voice_over_outlined,
-                          label: '角色配置',
+                          label: ref.watch(appStringsProvider).t('角色配置', 'Voices'),
                           onTap: _openRoleVoiceSheet,
                         ),
                         _BottomAction(
                           icon: Icons.text_fields_rounded,
-                          label: '排版/主题',
+                          label: ref.watch(appStringsProvider).t('排版/主题', 'Style'),
                           onTap: () {
                             _setChromeVisible(false);
                             _openTypographySheet();
@@ -3084,7 +3187,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               children: [
                 Flexible(
                   child: Tooltip(
-                    message: '当前角色 · ${tts.engine.shortLabel}',
+                    message: ref.watch(appStringsProvider).t(
+                      '当前角色 · ${tts.engine.shortLabel}',
+                      'Role · ${tts.engine.shortLabel}',
+                    ),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 9, vertical: 4),
@@ -3093,7 +3199,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: Text(
-                        seg?.roleName ?? '旁白',
+                        seg?.roleName == null || seg?.roleName == '旁白'
+                            ? ref.watch(appStringsProvider).t('旁白', 'Narrator')
+                            : seg!.roleName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -3107,7 +3215,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 ),
                 const SizedBox(width: 2),
                 IconButton(
-                  tooltip: '上一句',
+                  tooltip: ref.watch(appStringsProvider).t('上一句', 'Previous'),
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.skip_previous_rounded, size: 20),
                   onPressed: () {
@@ -3117,8 +3225,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 ),
                 IconButton(
                   tooltip: tts.isSwitchingEngine
-                      ? '正在切换模型...'
-                      : (tts.isPlaying ? '暂停' : '继续'),
+                      ? ref.watch(appStringsProvider).t('正在切换模型...', 'Switching engine...')
+                      : (tts.isPlaying
+                          ? ref.watch(appStringsProvider).t('暂停', 'Pause')
+                          : ref.watch(appStringsProvider).t('继续', 'Resume')),
                   visualDensity: VisualDensity.compact,
                   icon: tts.isSwitchingEngine
                       ? SizedBox(
@@ -3144,7 +3254,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         },
                 ),
                 IconButton(
-                  tooltip: '下一句',
+                  tooltip: ref.watch(appStringsProvider).t('下一句', 'Next'),
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.skip_next_rounded, size: 20),
                   onPressed: () {
@@ -3154,7 +3264,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                 ),
                 if (!isNarrow)
                   PopupMenuButton<double>(
-                    tooltip: '调整语速',
+                    tooltip: ref.watch(appStringsProvider).t('调整语速', 'Playback Speed'),
                     onOpened: () => _ttsAutoCollapseTimer?.cancel(),
                     onCanceled: _scheduleTtsAutoCollapse,
                     onSelected: (speed) {
@@ -3193,7 +3303,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                     ),
                   ),
                 PopupMenuButton<String>(
-                  tooltip: '更多设置（语速 / 定时 / 模型 / 角色）',
+                  tooltip: ref.watch(appStringsProvider).t(
+                    '更多设置（语速 / 定时 / 模型 / 角色）',
+                    'More (Speed / Timer / Models / Voices)',
+                  ),
                   onOpened: () => _ttsAutoCollapseTimer?.cancel(),
                   onCanceled: _scheduleTtsAutoCollapse,
                   icon: Icon(
@@ -3268,6 +3381,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                     }
                   },
                   itemBuilder: (_) {
+                    final s = ref.read(appStringsProvider);
                     final supportsDesktopEngines = Platform.isMacOS ||
                         Platform.isWindows ||
                         Platform.isLinux;
@@ -3298,18 +3412,20 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                           value: 'engine_qwen3',
                           child: checkedItem(
                             tts.engine == TtsEngineType.qwen3CustomVoice,
-                            hasQwen3 ? 'Qwen3 0.6B' : 'Qwen3 0.6B（去下载）',
+                            hasQwen3
+                                ? 'Qwen3 0.6B'
+                                : s.t('Qwen3 0.6B（去下载）', 'Qwen3 0.6B (Download)'),
                           ),
                         ),
                         const PopupMenuDivider(),
                       ],
                       if (isNarrow) ...[
-                        for (final s in const [0.75, 1.0, 1.25, 1.5, 2.0])
+                        for (final sp in const [0.75, 1.0, 1.25, 1.5, 2.0])
                           PopupMenuItem<String>(
-                            value: 'speed_$s',
+                            value: 'speed_$sp',
                             child: checkedItem(
-                              (tts.speed - s).abs() < 0.05,
-                              '语速：${s}x',
+                              (tts.speed - sp).abs() < 0.05,
+                              s.t('语速：${sp}x', 'Speed: ${sp}x'),
                             ),
                           ),
                         const PopupMenuDivider(),
@@ -3319,7 +3435,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         child: checkedItem(
                           !tts.stopAfterCurrentChapter &&
                               tts.sleepTimerMinutes == 15,
-                          '定时：15 分钟后停止',
+                          s.t('定时：15 分钟后停止', 'Sleep Timer: 15 min'),
                         ),
                       ),
                       PopupMenuItem<String>(
@@ -3327,7 +3443,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         child: checkedItem(
                           !tts.stopAfterCurrentChapter &&
                               tts.sleepTimerMinutes == 30,
-                          '定时：30 分钟后停止',
+                          s.t('定时：30 分钟后停止', 'Sleep Timer: 30 min'),
                         ),
                       ),
                       PopupMenuItem<String>(
@@ -3335,14 +3451,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         child: checkedItem(
                           !tts.stopAfterCurrentChapter &&
                               tts.sleepTimerMinutes == 60,
-                          '定时：60 分钟后停止',
+                          s.t('定时：60 分钟后停止', 'Sleep Timer: 60 min'),
                         ),
                       ),
                       PopupMenuItem<String>(
                         value: 'timer_chapter',
                         child: checkedItem(
                           tts.stopAfterCurrentChapter,
-                          '定时：播完本章停止',
+                          s.t('定时：播完本章停止', 'Sleep Timer: End of chapter'),
                         ),
                       ),
                       PopupMenuItem<String>(
@@ -3350,23 +3466,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         child: checkedItem(
                           !tts.stopAfterCurrentChapter &&
                               tts.sleepTimerMinutes == null,
-                          '关闭定时',
+                          s.t('关闭定时', 'Timer Off'),
                         ),
                       ),
                       const PopupMenuDivider(),
-                      const PopupMenuItem<String>(
+                      PopupMenuItem<String>(
                         value: 'roles',
-                        child: Text('角色与音色配置'),
+                        child: Text(s.t('角色与音色配置', 'Characters & Voices')),
                       ),
-                      const PopupMenuItem<String>(
+                      PopupMenuItem<String>(
                         value: 'models',
-                        child: Text('本地模型中心'),
+                        child: Text(s.t('本地模型中心', 'Local Speech Models')),
                       ),
                     ];
                   },
                 ),
                 IconButton(
-                  tooltip: '收起为悬浮球',
+                  tooltip: ref.watch(appStringsProvider).t('收起为悬浮球', 'Minimize'),
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 19),
                   onPressed: _collapseTtsCapsule,
@@ -4071,6 +4187,7 @@ class _SelectableTextSlice extends StatefulWidget {
       onLongPressWithoutDrag;
 
   const _SelectableTextSlice({
+    super.key,
     required this.text,
     required this.style,
     required this.highlights,

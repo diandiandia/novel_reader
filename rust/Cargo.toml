@@ -26,10 +26,15 @@ flutter_rust_bridge = "=2.7.0"
 sherpa-rs-sys = { version = "=0.6.8", optional = true }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", default-features = false, features = ["metal", "accelerate"], optional = true }
+qwen3-tts = { path = "third_party/qwen3-tts", default-features = false, features = ["metal", "accelerate"], optional = true }
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
-qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", default-features = false, features = ["cpu"], optional = true }
+qwen3-tts = { path = "third_party/qwen3-tts", default-features = false, features = ["cpu"], optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

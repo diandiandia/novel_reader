@@ -3,8 +3,11 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Result};
 #[cfg(feature = "sherpa-kokoro")]
-use super::dsp::{apply_cosine_fade, pause_ms_after_chunk};
-use super::dsp::{encode_wav_pcm16, process_pcm, sanitize_for_kokoro, DspConfig};
+use super::dsp::{
+    kokoro_outer_tail_ms, pause_ms_after_chunk, process_kokoro_pcm,
+    trim_edge_silence_conservative,
+};
+use super::dsp::{encode_wav_pcm16, sanitize_for_kokoro};
 use super::engine::{SynthesisRequest, SynthesizedAudio, TtsEngine, TtsEngineKind, VoiceProfile};
 use crate::role_engine::{split_long_text, MAX_TTS_SENTENCE_CHARS};
 
@@ -145,7 +148,10 @@ impl SafeKokoroTts {
                     .unwrap_or(std::ptr::null()),
                 max_num_sentences: 1,
                 rule_fars: std::ptr::null(),
-                silence_scale: 0.2,
+                // sherpa-onnx 的 ScaleSilence 对 >=200ms 静音做无淡化硬截断，
+                // 0.2 会导致 190ms 微停顿保持原长而 210ms 句间停顿反被压成 42ms，造成节奏倒挂；
+                // 调高至 0.75 在收紧冗余空白的同时保持停顿长短单调自然。
+                silence_scale: 0.75,
             };
             sherpa_rs_sys::SherpaOnnxCreateOfflineTts(&config)
         };
@@ -177,19 +183,38 @@ impl SafeKokoroTts {
     }
 }
 
-/// kokoro-multi-lang-v1_1 精选默认音色池（涵盖旁白沉稳男声、年轻男女角色声与英文女声）
+/// kokoro-multi-lang-v1_1 精选默认音色池：
+/// - 经全量 100 个中文音色实测与人工听审精选 10 男 10 女标准普通话
+/// - 模型原生英文音色仅包含 3 个女声（af_maple / af_sol / bf_vale，无原生英文男声）
 /// 完整模型共 103 个说话人：0-2 英文女声，3-57 中文女声 zf_*，58-102 中文男声 zm_*
 pub fn curated_kokoro_v11_voices() -> Vec<VoiceProfile> {
     vec![
-        VoiceProfile { voice_id: "zm_009".into(), speaker_sid: 58, display_name: "沉稳旁白男声 (zm_009)".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zm_010".into(), speaker_sid: 59, display_name: "清朗青年男声 (zm_010)".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zm_016".into(), speaker_sid: 65, display_name: "低沉大叔男声 (zm_016)".into(), gender: "male".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zm_025".into(), speaker_sid: 67, display_name: "温和叙事男声 (zm_025)".into(), gender: "male".into(), language: "zh".into(), recommended: false },
-        VoiceProfile { voice_id: "zf_001".into(), speaker_sid: 3,  display_name: "温柔叙事女声 (zf_001)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zf_002".into(), speaker_sid: 4,  display_name: "清亮少女声 (zf_002)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zf_008".into(), speaker_sid: 10, display_name: "知性御姐女声 (zf_008)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
-        VoiceProfile { voice_id: "zf_018".into(), speaker_sid: 12, display_name: "轻柔细腻女声 (zf_018)".into(), gender: "female".into(), language: "zh".into(), recommended: false },
-        VoiceProfile { voice_id: "af_maple".into(), speaker_sid: 0, display_name: "English Female (af_maple)".into(), gender: "female".into(), language: "en".into(), recommended: false },
+        // ── 10 个精选中文普通话男声 ──
+        VoiceProfile { voice_id: "zm_009".into(), speaker_sid: 58,  display_name: "沉稳旁白男声 (zm_009)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_010".into(), speaker_sid: 59,  display_name: "清朗青年男声 (zm_010)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_011".into(), speaker_sid: 60,  display_name: "低沉磁性男声 (zm_011)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_012".into(), speaker_sid: 61,  display_name: "温暖叙事男声 (zm_012)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_013".into(), speaker_sid: 62,  display_name: "醇厚稳重男声 (zm_013)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_016".into(), speaker_sid: 65,  display_name: "温润少年男声 (zm_016)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_025".into(), speaker_sid: 67,  display_name: "温和叙事男声 (zm_025)".into(), gender: "male".into(),   language: "zh".into(), recommended: false },
+        VoiceProfile { voice_id: "zm_041".into(), speaker_sid: 75,  display_name: "明亮阳光男声 (zm_041)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_045".into(), speaker_sid: 76,  display_name: "儒雅播音男声 (zm_045)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zm_097".into(), speaker_sid: 100, display_name: "浑厚大叔男声 (zm_097)".into(), gender: "male".into(),   language: "zh".into(), recommended: true },
+        // ── 10 个精选中文普通话女声 ──
+        VoiceProfile { voice_id: "zf_001".into(), speaker_sid: 3,   display_name: "温柔叙事女声 (zf_001)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_002".into(), speaker_sid: 4,   display_name: "温婉知性女声 (zf_002)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_008".into(), speaker_sid: 10,  display_name: "知性御姐女声 (zf_008)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_017".into(), speaker_sid: 11,  display_name: "清甜少女声 (zf_017)".into(),   gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_018".into(), speaker_sid: 12,  display_name: "轻柔细腻女声 (zf_018)".into(), gender: "female".into(), language: "zh".into(), recommended: false },
+        VoiceProfile { voice_id: "zf_021".into(), speaker_sid: 14,  display_name: "明快清亮女声 (zf_021)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_027".into(), speaker_sid: 19,  display_name: "柔和治愈女声 (zf_027)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_036".into(), speaker_sid: 22,  display_name: "沉静端庄女声 (zf_036)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_043".into(), speaker_sid: 27,  display_name: "灵动抒情女声 (zf_043)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        VoiceProfile { voice_id: "zf_088".into(), speaker_sid: 52,  display_name: "干练播音女声 (zf_088)".into(), gender: "female".into(), language: "zh".into(), recommended: true },
+        // ── 模型内置全部 3 个原生英文女声（无原生英文男声）──
+        VoiceProfile { voice_id: "af_maple".into(), speaker_sid: 0, display_name: "美式英文女声 · 清晰自然 (af_maple)".into(), gender: "female".into(), language: "en".into(), recommended: true },
+        VoiceProfile { voice_id: "af_sol".into(),   speaker_sid: 1, display_name: "美式英文女声 · 温润舒缓 (af_sol)".into(),   gender: "female".into(), language: "en".into(), recommended: true },
+        VoiceProfile { voice_id: "bf_vale".into(),  speaker_sid: 2, display_name: "英式英文女声 · 优雅古典 (bf_vale)".into(),  gender: "female".into(), language: "en".into(), recommended: true },
     ]
 }
 
@@ -299,43 +324,56 @@ impl TtsEngine for KokoroEngine {
         let chunks = split_long_text(&cleaned, MAX_TTS_SENTENCE_CHARS);
 
         #[cfg(feature = "sherpa-kokoro")]
-        let mut samples: Vec<f32> = {
+        let samples: Vec<f32> = {
             lower_android_tts_thread_priority();
             let mut guard = self.tts.lock();
             let mut merged = Vec::new();
             let total_chunks = chunks.len();
+            let outer_tail_ms = kokoro_outer_tail_ms(&cleaned);
             for (idx, (_, _, chunk_text)) in chunks.into_iter().enumerate() {
                 let (mut chunk_samples, _sr) = guard
                     .create(&chunk_text, req.speaker_sid, req.speed)
                     .map_err(|e| anyhow!("sherpa-onnx 合成失败: {e}"))?;
-                if total_chunks > 1 {
-                    apply_cosine_fade(&mut chunk_samples, self.sample_rate, 10.0);
-                }
+
+                let head_ms = if idx == 0 { 35 } else { 25 };
+                let tail_ms = if idx + 1 == total_chunks {
+                    outer_tail_ms
+                } else {
+                    75
+                };
+                // 使用极低自适应门限（0.0012）保守裁剪多余静音并保留充足首尾气口，
+                // 防止吞掉轻柔句尾字音；再逐片做有声段 RMS 响度均衡与 6ms 余弦淡入淡出。
+                trim_edge_silence_conservative(
+                    &mut chunk_samples,
+                    self.sample_rate,
+                    0.0012,
+                    head_ms,
+                    tail_ms,
+                );
+                process_kokoro_pcm(&mut chunk_samples, self.sample_rate, req.enable_denoise);
                 merged.extend_from_slice(&chunk_samples);
+
                 if idx + 1 < total_chunks {
-                    let pause_ms = pause_ms_after_chunk(&chunk_text);
-                    let silence_len =
-                        ((self.sample_rate as u64 * pause_ms as u64) / 1000) as usize;
-                    merged.resize(merged.len() + silence_len, 0.0);
+                    let target_pause = pause_ms_after_chunk(&chunk_text);
+                    // 内部分片已保留 75ms 尾缓冲 + 下片 25ms 首缓冲（合计 100ms）
+                    let extra_ms = target_pause.saturating_sub(100);
+                    if extra_ms > 0 {
+                        let silence_len =
+                            ((self.sample_rate as u64 * extra_ms as u64) / 1000) as usize;
+                        merged.resize(merged.len() + silence_len, 0.0);
+                    }
                 }
             }
             merged
         };
 
         #[cfg(not(feature = "sherpa-kokoro"))]
-        let mut samples: Vec<f32> = {
+        let samples: Vec<f32> = {
             // 未开启 sherpa-kokoro feature 时生成等长静音帧用于链路自测
             let total_chars: usize = chunks.iter().map(|(_, _, c)| c.chars().count()).sum();
             let est_secs = ((total_chars as f32) / (5.0 * req.speed.max(0.5))).clamp(0.4, 8.0);
             vec![0.0f32; (est_secs * self.sample_rate as f32) as usize]
         };
-
-        if req.enable_denoise {
-            process_pcm(&mut samples, DspConfig {
-                sample_rate: self.sample_rate,
-                ..Default::default()
-            });
-        }
 
         let duration_ms = ((samples.len() as f64 / self.sample_rate as f64) * 1000.0).round() as u32;
         let wav_bytes = encode_wav_pcm16(&samples, self.sample_rate);
@@ -352,10 +390,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_curated_kokoro_voices_ten_each_unique() {
+        let voices = curated_kokoro_v11_voices();
+        let zh_males = voices.iter().filter(|v| v.language == "zh" && v.gender == "male").count();
+        let zh_females = voices.iter().filter(|v| v.language == "zh" && v.gender == "female").count();
+        let en_females = voices.iter().filter(|v| v.language == "en" && v.gender == "female").count();
+        assert_eq!(zh_males, 10);
+        assert_eq!(zh_females, 10);
+        assert_eq!(en_females, 3);
+        let ids: std::collections::HashSet<_> = voices.iter().map(|v| &v.voice_id).collect();
+        let sids: std::collections::HashSet<_> = voices.iter().map(|v| v.speaker_sid).collect();
+        assert_eq!(ids.len(), voices.len());
+        assert_eq!(sids.len(), voices.len());
+    }
+
+    #[test]
     fn test_pause_ms_after_chunk() {
-        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了。"), 130);
-        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了，"), 75);
-        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了"), 50);
+        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了。"), 140);
+        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了，"), 80);
+        assert_eq!(super::super::dsp::pause_ms_after_chunk("雨停了"), 45);
+        assert_eq!(super::super::dsp::kokoro_outer_tail_ms("雨停了。"), 180);
+        assert_eq!(super::super::dsp::kokoro_outer_tail_ms("雨停了，"), 120);
+        assert_eq!(super::super::dsp::kokoro_outer_tail_ms("雨停了"), 110);
     }
 
     #[test]

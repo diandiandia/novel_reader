@@ -492,12 +492,43 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   bool get _preferMemoryAudioSource =>
       Platform.isIOS || Platform.isAndroid || (Platform.isMacOS && kDebugMode);
 
-  /// 移动端（Android / iOS）上将 Kokoro 单句上限收窄至 42 字：
-  /// 实测中短句 RTF 略优于 80 字，且首句起播与续播断流恢复耗时减半。
-  int get _activeMaxSentenceChars =>
-      (Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11
-          ? 42
-          : RuleBasedRoleSplitter.maxSentenceChars;
+  /// 移动端 Kokoro 单句上限控制在 56 字；Windows Qwen3（CPU RTF ≈ 1.35）收窄至 38 字，
+  /// 避免「短句后紧跟 70~80 字长句」造成十几秒的句间干等。
+  int get _activeMaxSentenceChars {
+    if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
+      return 56;
+    }
+    if (Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice) {
+      return 38;
+    }
+    return RuleBasedRoleSplitter.maxSentenceChars;
+  }
+
+  /// 合并过短碎句：
+  /// - Kokoro 全平台（< 18 字合并至 52 字），为时长预测器提供完整语境并减少切段
+  /// - Windows Qwen3（< 14 字合并至 38 字），使各句时长均衡、降低句间断流等待
+  List<SpeechSegment> _normalizeQueueForEngine(
+    List<SpeechSegment> segments,
+    List<ParagraphNode> paragraphs,
+  ) {
+    if (state.engine == TtsEngineType.kokoroV11) {
+      return RuleBasedRoleSplitter.mergeShortSegments(
+        segments,
+        paragraphs,
+        minChars: 18,
+        maxMergedChars: 52,
+      );
+    }
+    if (Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice) {
+      return RuleBasedRoleSplitter.mergeShortSegments(
+        segments,
+        paragraphs,
+        minChars: 14,
+        maxMergedChars: 38,
+      );
+    }
+    return segments;
+  }
 
   /// 高低水位迟滞预缓冲预算：
   /// 移动端 Kokoro 攒满 24s 后停止推理，让大核彻底深睡后再于 10s 水位唤醒补满，
@@ -597,6 +628,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     Future<void> Function()? onChapterCompleted,
   }) async {
     final nonce = ++_sessionNonce;
+    unawaited(RustTtsBridge.cancelSynthesis());
     _onChapterCompleted = onChapterCompleted;
     _currentBookTitle = bookTitle;
     _currentChapterTitle = chapterTitle;
@@ -643,21 +675,16 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     final knownNames = <String>{
       for (final r in _roleMap.values) ...[r.roleName, ...r.aliases],
     };
-    var builtQueue = RuleBasedRoleSplitter.splitChapter(
-      chapterIdx,
-      paragraphs,
-      knownRoles: knownNames,
-      splitDialogue: hasCustomRoles,
-      maxChars: _activeMaxSentenceChars,
-    );
-    if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
-      builtQueue = RuleBasedRoleSplitter.mergeShortSegments(
-        builtQueue,
+    final builtQueue = _normalizeQueueForEngine(
+      RuleBasedRoleSplitter.splitChapter(
+        chapterIdx,
         paragraphs,
-        minChars: 12,
-        maxMergedChars: 36,
-      );
-    }
+        knownRoles: knownNames,
+        splitDialogue: hasCustomRoles,
+        maxChars: _activeMaxSentenceChars,
+      ),
+      paragraphs,
+    );
     _queue = builtQueue;
     if (_queue.isEmpty) return;
 
@@ -684,10 +711,18 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     }
     if (_queueIndex < 0) _queueIndex = 0;
 
-    // 仅对 Kokoro 起播首句做短从句拆分以极致降低 TTFA；Qwen3 切片会增加 decode 开销并打断韵律
-    if (state.engine == TtsEngineType.kokoroV11) {
-      final fastStart =
-          RuleBasedRoleSplitter.splitFirstForFastStart(_queue[_queueIndex]);
+    // 起播首句快速短切：Kokoro 全端启用；Windows 端 Qwen3 在首句超过 32 字时拆出首个短从句以大幅降低首音延迟
+    final shouldFastSplit = state.engine == TtsEngineType.kokoroV11 ||
+        (Platform.isWindows &&
+            state.engine == TtsEngineType.qwen3CustomVoice &&
+            _queue[_queueIndex].text.length > 32);
+    if (shouldFastSplit) {
+      final isQwen = state.engine == TtsEngineType.qwen3CustomVoice;
+      final fastStart = RuleBasedRoleSplitter.splitFirstForFastStart(
+        _queue[_queueIndex],
+        minChars: isQwen ? 10 : 14,
+        maxChars: isQwen ? 24 : 32,
+      );
       if (fastStart.length > 1) {
         _queue = [
           ..._queue.sublist(0, _queueIndex),
@@ -739,21 +774,16 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       final knownNames = <String>{
         for (final r in _roleMap.values) ...[r.roleName, ...r.aliases],
       };
-      var rebuilt = RuleBasedRoleSplitter.splitChapter(
-        _lastChapterIdx,
-        _lastParagraphs,
-        knownRoles: knownNames,
-        splitDialogue: nextHasCustom,
-        maxChars: _activeMaxSentenceChars,
-      );
-      if ((Platform.isAndroid || Platform.isIOS) && state.engine == TtsEngineType.kokoroV11) {
-        rebuilt = RuleBasedRoleSplitter.mergeShortSegments(
-          rebuilt,
+      final rebuilt = _normalizeQueueForEngine(
+        RuleBasedRoleSplitter.splitChapter(
+          _lastChapterIdx,
           _lastParagraphs,
-          minChars: 12,
-          maxMergedChars: 36,
-        );
-      }
+          knownRoles: knownNames,
+          splitDialogue: nextHasCustom,
+          maxChars: _activeMaxSentenceChars,
+        ),
+        _lastParagraphs,
+      );
       if (rebuilt.isNotEmpty) {
         _queue = rebuilt;
         if (anchor != null) {
@@ -871,7 +901,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     return fut;
   }
 
-  /// 串行向前缓冲（常规 2 句，设备处于 serious/critical 热压力时自动降为 1 句）
+  /// 串行向前缓冲（常规 2 句，Windows Qwen3 缓冲 3 句，设备高热负载时降为 1 句）
   void _prefetchNextIfIdle(
     int nextIdx,
     int nonce, {
@@ -879,7 +909,12 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     int? version,
   }) {
     final v = version ?? _prefetchVersion;
-    final left = remaining ?? (state.thermalState.isHighThermalLoad ? 1 : 2);
+    final defaultAhead =
+        Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice
+            ? 4
+            : 2;
+    final left =
+        remaining ?? (state.thermalState.isHighThermalLoad ? 1 : defaultAhead);
     if (left <= 0 || v != _prefetchVersion) return;
     if (nonce != _sessionNonce || !state.isPlaying || state.isSwitchingEngine) {
       return;
@@ -1032,6 +1067,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _loadedNonce = nonce;
 
     final startSeg = _queue[startIdx];
+    state = state.copyWith(currentSegment: startSeg);
     _audioHandler.updateNowPlaying(
       bookTitle: _currentBookTitle,
       chapterTitle: _currentChapterTitle,
@@ -1101,18 +1137,14 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     if (nonce != _sessionNonce || !state.isPlaying || _queueIndex >= _queue.length) return;
 
     final seg = _queue[_queueIndex];
-    _audioHandler.updateNowPlaying(
-      bookTitle: _currentBookTitle,
-      chapterTitle: _currentChapterTitle,
-      roleName: seg.roleName,
-      playing: true,
-    );
     Uint8List? wavBytes;
     try {
       wavBytes = await _ensureSegmentAudio(_queueIndex);
     } catch (e) {
       if (nonce != _sessionNonce || !state.isPlaying) return;
-      state = state.copyWith(lastError: '语音合成失败：$e');
+      if (!e.toString().contains('Synthesis cancelled')) {
+        state = state.copyWith(lastError: '语音合成失败：$e');
+      }
     }
     if (nonce != _sessionNonce || !state.isPlaying) return;
 
@@ -1153,15 +1185,23 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         _loadedSegIndex = playingIdx;
         _loadedNonce = nonce;
 
-        _audioHandler.updateNowPlaying(
-          bookTitle: _currentBookTitle,
-          chapterTitle: _currentChapterTitle,
-          roleName: seg.roleName,
-          playing: true,
-          duration: duration,
-        );
+        final effectiveSpeed =
+            state.engine == TtsEngineType.qwen3CustomVoice ? state.speed : 1.0;
+        final mediaDurMs = duration != null && duration.inMilliseconds > 0
+            ? duration.inMilliseconds
+            : TtsAudioLruCache.estimateWavDurationMs(wavBytes);
+        final minWallMs =
+            ((mediaDurMs / effectiveSpeed.clamp(0.5, 3.0)) * 0.55)
+                .round()
+                .clamp(0, 60000);
+        final minPosMs = (mediaDurMs * 0.55).round();
+        final playStartedAt = DateTime.now();
+        Duration lastPos = Duration.zero;
+        final posSub = _player.positionStream.listen((p) {
+          if (p > lastPos) lastPos = p;
+        });
 
-        // 严格监听 ProcessingState.completed 推进下一句，避免依赖 play() Future 提前返回
+        // 严格监听 ProcessingState.completed 推进下一句，并拦截 media_kit 偶发的过期/提前 completed 事件
         final completer = Completer<void>();
         _completionCompleter = completer;
         bool seenActive = false;
@@ -1171,15 +1211,35 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
               ps.processingState == ProcessingState.loading) {
             seenActive = true;
           } else if (ps.processingState == ProcessingState.completed &&
-              (seenActive || _player.position > Duration.zero)) {
-            if (!completer.isCompleted) completer.complete();
+              (seenActive || lastPos > Duration.zero)) {
+            final elapsedMs =
+                DateTime.now().difference(playStartedAt).inMilliseconds;
+            final playedEnough = mediaDurMs <= 400 ||
+                lastPos.inMilliseconds >= minPosMs ||
+                elapsedMs >= minWallMs;
+            if (playedEnough && !completer.isCompleted) {
+              completer.complete();
+            }
           }
         });
 
+        // 与实际起播严格同步更新当前高亮句与系统播控标题，避免 Qwen 合成等待期间提前跳到下一句
+        state = state.copyWith(currentSegment: seg);
+        _audioHandler.updateNowPlaying(
+          bookTitle: _currentBookTitle,
+          chapterTitle: _currentChapterTitle,
+          roleName: seg.roleName,
+          playing: true,
+          duration: duration,
+        );
         unawaited(_player.play());
         // 首句已开始播报后再触发下一句预取，避免抢占起播瞬间的 CPU 资源
         _prefetchNextIfIdle(_queueIndex + 1, nonce);
-        await completer.future;
+        try {
+          await completer.future;
+        } finally {
+          await posSub.cancel();
+        }
         await _cancelPendingCompletion();
         _deleteTempFile(wavPath);
 
@@ -1198,6 +1258,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       }
     } else {
       // 未编译 FRB 动态库时的平滑无声时序预览，确保 UI 与多角色高亮完整可测
+      state = state.copyWith(currentSegment: seg);
       final ms = ((seg.text.length / 5.0) * 1000 / state.speed).clamp(1200, 9000).round();
       _fallbackTimer?.cancel();
       _fallbackTimer = Timer(Duration(milliseconds: ms), () => _advance(nonce));
@@ -1209,7 +1270,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     _prefetchCache.removeWhere((k, _) => k <= _queueIndex);
     if (_queueIndex + 1 < _queue.length) {
       _queueIndex++;
-      state = state.copyWith(currentSegment: _queue[_queueIndex]);
+      // 不在此处提前更新 currentSegment：待下一句合成并真正开始播放时再同步切换高亮，
+      // 彻底消除 Qwen3 合成等待期「显示已读下一句、声音仍是上一句」的错位。
       _playCurrent(nonce);
     } else if (!state.stopAfterCurrentChapter && _onChapterCompleted != null) {
       _onChapterCompleted!.call();
@@ -1274,6 +1336,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
     if (_queueIndex + 1 < _queue.length) {
       // 必须先递增 _sessionNonce 再取消 completer，避免旧 _playCurrent 被唤醒后误推进
       _sessionNonce++;
+      unawaited(RustTtsBridge.cancelSynthesis());
       _fallbackTimer?.cancel();
       _cancelPendingCompletion();
       unawaited(_resetGaplessPlaylist());
@@ -1289,6 +1352,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   void skipPrevious() {
     if (_queueIndex > 0) {
       _sessionNonce++;
+      unawaited(RustTtsBridge.cancelSynthesis());
       _fallbackTimer?.cancel();
       _cancelPendingCompletion();
       unawaited(_resetGaplessPlaylist());
@@ -1343,6 +1407,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
     // 必须同步递增 _sessionNonce，阻止 _cancelPendingCompletion() 唤醒旧 _playCurrent 误推进并重新拉起旧引擎预取
     final switchNonce = ++_sessionNonce;
+    unawaited(RustTtsBridge.cancelSynthesis());
     state = state.copyWith(isSwitchingEngine: true, clearError: true);
     _fallbackTimer?.cancel();
     _prefetchCache.clear();
@@ -1394,6 +1459,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
       state = state.copyWith(engine: engine);
       if (targetBookId != null) {
         await reloadRoles(targetBookId);
+      } else {
+        _roleMap = {};
       }
       switched = true;
       return true;
@@ -1453,6 +1520,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
   void stop() {
     // 先递增 _sessionNonce，阻止取消 completion 后旧 _playCurrent 误触发下一句
     _sessionNonce++;
+    unawaited(RustTtsBridge.cancelSynthesis());
     _fallbackTimer?.cancel();
     _sleepTimer?.cancel();
     _cancelPendingCompletion();

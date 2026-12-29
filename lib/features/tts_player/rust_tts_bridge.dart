@@ -128,6 +128,21 @@ class RustTtsBridge {
     await _backend.unloadEngine();
   }
 
+  static Future<void> cancelSynthesis() async {
+    if (!_initialized || _backend is _PreviewNoopBackend) return;
+    try {
+      await _backend.synthesizeSentence(
+        text: '__NOVEL_READER_CANCEL__',
+        voiceId: '',
+        speakerSid: 0,
+        speed: 1.0,
+        enableDenoise: false,
+      );
+    } catch (_) {
+      // 忽略取消指令异常
+    }
+  }
+
   static Future<Uint8List?> synthesizeWav({
     required String text,
     required String voiceId,

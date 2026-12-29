@@ -16,6 +16,6 @@ rust/target/
 *.db
 *.onnx
 *.tar.bz2
-models/
+/models/
 books_cache/
 book_assets/

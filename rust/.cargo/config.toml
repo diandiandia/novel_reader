@@ -2,3 +2,7 @@
 # 使 FRB 在 `flutter run` 时按 `rust/target/release/` 加载的 libnovel_reader_core.dylib 可被完整链接。
 [target.'cfg(target_os = "macos")']
 rustflags = ["-C", "link-arg=-Wl,-rpath,@loader_path"]
+
+# Windows x86_64 启用 AVX2 + FMA + F16C 指令集，激活 Candle 量化点积与向量化内核（Q8_0/Q4_K/F32）。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+avx2,+fma,+f16c"]
