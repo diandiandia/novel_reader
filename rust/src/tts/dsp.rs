@@ -533,7 +533,8 @@ pub fn trim_edge_silence_conservative(
     }
 }
 
-/// 裁剪尾部过长静音（例如 Qwen3 漏触发 EOS 后拖出的空白），保留 `keep_tail_ms` 自然余音
+/// 裁剪尾部过长静音（例如 Qwen3 漏触发 EOS 后拖出的空白），保留 `keep_tail_ms` 自然余音。
+/// 使用自适应低门限 `min(threshold, peak * 0.006)` 保护轻柔句尾辅音与轻声字不被误切。
 pub fn trim_trailing_silence(
     samples: &mut Vec<f32>,
     sample_rate: u32,
@@ -543,7 +544,12 @@ pub fn trim_trailing_silence(
     if samples.is_empty() {
         return;
     }
-    let Some(last_active) = samples.iter().rposition(|s| s.abs() >= threshold) else {
+    let peak = samples.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+    if peak < 0.001 {
+        return;
+    }
+    let eff_threshold = threshold.min(peak * 0.006).max(0.0005);
+    let Some(last_active) = samples.iter().rposition(|s| s.abs() >= eff_threshold) else {
         return;
     };
     let keep = ((sample_rate as u64 * keep_tail_ms as u64) / 1000) as usize;

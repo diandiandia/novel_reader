@@ -1187,6 +1187,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
         final effectiveSpeed =
             state.engine == TtsEngineType.qwen3CustomVoice ? state.speed : 1.0;
+        final isQwenWin =
+            Platform.isWindows && state.engine == TtsEngineType.qwen3CustomVoice;
         final wavDurMs = TtsAudioLruCache.estimateWavDurationMs(wavBytes);
         final mediaDurMs =
             (duration != null && duration.inMilliseconds > wavDurMs)
@@ -1194,21 +1196,30 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
                 : wavDurMs;
         final expectedWallMs =
             (mediaDurMs / effectiveSpeed.clamp(0.5, 3.0)).round().clamp(0, 60000);
-        // 严格防提前跳句：仅允许播放进度 >= 90% 或墙钟 >= 94% 预计时长时采信 completed，
-        // 避免 Windows libmpv 提前触发 EOF 或过期事件导致一句话没读完就被 stop() 截断。
-        final minWallMs = (expectedWallMs * 0.94).round();
-        final minPosMs = (mediaDurMs * 0.90).round();
-        final playStartedAt = DateTime.now();
+        // 严格防提前跳句与吞尾字：
+        // 1. 墙钟计时锚定到真实起播（首个 position > 0 或 playing 活跃态），消除 Windows libmpv
+        //    在 Qwen3 高 CPU 占用下打开 WASAPI 音频设备时的 200~600ms 启动偏差；
+        // 2. 进度达到 >= 96%（或无进度 tick 时墙钟 >= 100% 预计时长）才采信 completed；
+        // 3. 若 libmpv 提前报 completed，用剩余预计时长 + 450ms safetyTimer 兜底；
+        // 4. Windows 下保留 380ms（Qwen3）/ 220ms（Kokoro）排空缓冲后再 stop() 销毁 mpv 实例。
+        final minPosMs = (mediaDurMs * 0.96).round();
+        final drainMs = isQwenWin ? 380 : 220;
+        DateTime? playbackStartedAt;
         Duration lastPos = Duration.zero;
         Timer? drainTimer;
         Timer? safetyTimer;
+        Timer? prefetchDelayTimer;
         final posSub = _player.positionStream.listen((p) {
+          if (p > Duration.zero) {
+            playbackStartedAt ??= DateTime.now();
+          }
           if (p > lastPos) lastPos = p;
         });
 
         final completer = Completer<void>();
         _completionCompleter = completer;
         bool seenActive = false;
+        bool earlyCompleted = false;
         void finishSegment() {
           drainTimer?.cancel();
           safetyTimer?.cancel();
@@ -1222,28 +1233,36 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
               ps.processingState == ProcessingState.buffering ||
               ps.processingState == ProcessingState.loading) {
             seenActive = true;
+            if (ps.playing && ps.processingState == ProcessingState.ready) {
+              playbackStartedAt ??= DateTime.now();
+            }
           } else if (ps.processingState == ProcessingState.completed &&
               (seenActive || lastPos > Duration.zero)) {
-            final elapsedMs =
-                DateTime.now().difference(playStartedAt).inMilliseconds;
+            final startAnchor = playbackStartedAt;
+            final elapsedMs = startAnchor != null
+                ? DateTime.now().difference(startAnchor).inMilliseconds
+                : 0;
+            final posFinished = lastPos.inMilliseconds >= minPosMs;
+            final wallFinished =
+                startAnchor != null && elapsedMs >= expectedWallMs;
             final playedEnough = mediaDurMs <= 400 ||
-                lastPos.inMilliseconds >= minPosMs ||
-                elapsedMs >= minWallMs;
+                (lastPos > Duration.zero
+                    ? (posFinished || elapsedMs >= expectedWallMs + 150)
+                    : wallFinished);
             if (playedEnough) {
               if (Platform.isWindows) {
-                // 等待 WASAPI 尾部音频缓冲排空，再允许切到下一句 stop() 销毁 mpv 实例
                 drainTimer ??= Timer(
-                  const Duration(milliseconds: 180),
+                  Duration(milliseconds: drainMs),
                   finishSegment,
                 );
               } else {
                 finishSegment();
               }
             } else {
-              // 若 libmpv 提前报了 completed，安排在剩余预期播放时长结束后安全推进，防止卡死
-              final remainMs = (expectedWallMs - elapsedMs).clamp(80, 30000);
+              earlyCompleted = true;
+              final remainMs = (expectedWallMs - elapsedMs).clamp(120, 30000);
               safetyTimer ??= Timer(
-                Duration(milliseconds: remainMs + 220),
+                Duration(milliseconds: remainMs + 450),
                 finishSegment,
               );
             }
@@ -1260,14 +1279,32 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
           duration: duration,
         );
         unawaited(_player.play());
-        // 首句已开始播报后再触发下一句预取，避免抢占起播瞬间的 CPU 资源
-        _prefetchNextIfIdle(_queueIndex + 1, nonce);
+        // Windows Qwen3 延迟 300ms 再启动下一句预取，让 libmpv/WASAPI 无争抢完成起播开流
+        if (isQwenWin) {
+          prefetchDelayTimer = Timer(const Duration(milliseconds: 300), () {
+            if (nonce == _sessionNonce && state.isPlaying && !completer.isCompleted) {
+              _prefetchNextIfIdle(_queueIndex + 1, nonce);
+            }
+          });
+        } else {
+          _prefetchNextIfIdle(_queueIndex + 1, nonce);
+        }
         try {
           await completer.future;
         } finally {
+          prefetchDelayTimer?.cancel();
           drainTimer?.cancel();
           safetyTimer?.cancel();
           await posSub.cancel();
+          if (kDebugMode && isQwenWin) {
+            final elapsed = playbackStartedAt != null
+                ? DateTime.now().difference(playbackStartedAt!).inMilliseconds
+                : 0;
+            debugPrint(
+              '[TTS-END] seg=#$playingIdx wav=${wavDurMs}ms dur=${mediaDurMs}ms '
+              'lastPos=${lastPos.inMilliseconds}ms elapsed=${elapsed}ms early=$earlyCompleted',
+            );
+          }
         }
         await _cancelPendingCompletion();
         _deleteTempFile(wavPath);

@@ -304,8 +304,8 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
                     )
                     .map_err(|e| anyhow!("Qwen3-TTS 合成失败: {e}"))?
                     .samples;
-                // 低门限（0.0015）裁剪漏 EOS 拖出的纯静音尾，同时保留 220ms 自然尾音避免吞字
-                trim_trailing_silence(&mut chunk_samples, self.sample_rate, 0.0015, 220);
+                // 低门限自适应裁剪漏 EOS 拖出的纯静音尾，同时保留 280ms 自然尾音避免吞字
+                trim_trailing_silence(&mut chunk_samples, self.sample_rate, 0.0015, 280);
                 if total_chunks > 1 {
                     apply_cosine_fade(&mut chunk_samples, self.sample_rate, 6.0);
                 }
@@ -329,8 +329,8 @@ impl TtsEngine for Qwen3CustomVoiceEngine {
             vec![0.0f32; (est_secs * self.sample_rate as f32) as usize]
         };
 
-        // Qwen3 声码器本身底噪极低：低门限保守裁尾并留足 220ms 余音防吞字，再做有声段 RMS 均衡
-        trim_trailing_silence(&mut samples, self.sample_rate, 0.0015, 220);
+        // Qwen3 声码器本身底噪极低：低门限保守裁尾并留足 280ms 余音防吞字，再做有声段 RMS 均衡
+        trim_trailing_silence(&mut samples, self.sample_rate, 0.0015, 280);
         process_qwen3_pcm(&mut samples, self.sample_rate, req.enable_denoise);
 
         let duration_ms =
