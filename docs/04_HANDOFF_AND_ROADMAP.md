@@ -2,41 +2,58 @@
 
 ## 1. 15 分钟快速上手
 
-1. 安装环境：Flutter `>= 3.24`（Dart `>= 3.3`）、Rust stable、以及 `cargo install flutter_rust_bridge_codegen`。
-2. 在项目根目录执行：
+1. 安装环境：Flutter `>= 3.24`（Dart `>= 3.3`）、Rust stable、以及 `cargo install flutter_rust_bridge_codegen`（Windows 需 MSVC Build Tools 与 LLVM/`LIBCLANG_PATH`）。
+2. 初始化与生成绑定：
    ```bash
    flutter create . --platforms=android,ios,windows,macos
    flutter pub get
    dart run flutter_launcher_icons
    flutter_rust_bridge_codegen generate
    ```
-3. 桌面端构建（macOS / Windows）会自动将 `rust/target/release/` 下的动态库打包签名进应用（macOS 通过 `scripts/build_macos_rust.sh`），`lib/main.dart` 启动时自动调用 `NovelReaderRust.init(...)` 并注册 `GeneratedRustTtsBackend()`；未编译原生库的环境（如单元测试或无交叉编译的模拟器）会自动平滑回退至静默预览模式。
+3. 构建与运行：
+   - **Windows**：先编译 `cd rust && cargo build --release --offline --features "sherpa-kokoro,desktop-qwen3"`（注意 `windows/CMakeLists.txt` 会校验 `novel_reader_core.dll >= 1MB`），再执行 `flutter build windows --release` 或 `flutter run -d windows`。
+   - **macOS**：通过 `scripts/build_macos_rust.sh` 与 Xcode `Embed Rust Libraries` 自动打包签名 3 个 `.dylib`。
+   - **无原生库环境**（单元测试/无交叉编译模拟器）：应用会自动回退至静默预览模式，并提示未加载原生推理库。
 
 ## 2. 核心目录职责速查
 
-- `lib/core/theme/`：四套低饱和护眼主题与排版设置持久化（`SharedPreferences`）。
-- `lib/core/database/`：SQLite（`sqflite` + 桌面端 `sqflite_common_ffi`）全套表定义与 DAO。
-- `lib/core/parser/`：TXT 全编码零拷贝解析、EPUB 文本与插图提取、内置样章。
-- `lib/features/reader/`：自绘分页引擎（`pagination_engine.dart`）与统一触屏/键鼠阅读页面（`reader_page.dart`）。
-- `lib/features/tts_player/`：多角色调度与预缓冲队列（`tts_controller.dart`）、角色音色与降噪设置抽屉（`role_voice_sheet.dart`）、Rust 桥接层。
-- `lib/features/model_manager/`：模型清单（含国内镜像/官方源）、断点续传下载器与管理页面。
-- `rust/src/`：Kokoro v1.1 FP32、Qwen3-TTS 0.6B CustomVoice（`desktop-qwen3` 特性，Candle + Metal / CPU）、DSP 降噪管线与多角色切分。
+- `lib/core/theme/`：四套低饱和护眼主题（`reader_theme.dart`）与 6 项内置预设 + `.ttf/.otf/.ttc` 自定义字体管理（`reader_fonts.dart`）。
+- `lib/core/i18n/`：零外部依赖中英文/跟随系统文案切换（`app_locale.dart`）。
+- `lib/core/database/`：SQLite（`sqflite` + 桌面端 `sqflite_common_ffi`）全套表定义与 DAO（`novel_reader_v3.db`）。
+- `lib/core/parser/`：TXT 全编码按偏移读取、EPUB 文本与插图提取、内置样章。
+- `lib/features/settings/`：独立全局设置页（语言、默认主题、字体管理、模型中心入口）。
+- `lib/features/reader/`：自绘分页引擎（`pagination_engine.dart`）与统一触屏/键鼠阅读页面（`reader_page.dart`，已移除句首悬停播放三角标志）。
+- `lib/features/tts_player/`：双引擎调度与防跳句守卫（`tts_controller.dart`）、角色音色与试听抽屉（`role_voice_sheet.dart`）、Kokoro 23 音色与 Qwen3 9 音色定义、Rust 桥接层。
+- `lib/features/model_manager/`：模型清单（官方源 / ModelScope 国内镜像）、HTTP Range 断点续传与 `Isolate` 解压下载器。
+- `rust/src/`：Kokoro v1.1 FP32（`SafeKokoroTts`）、Qwen3-TTS 0.6B CustomVoice（`desktop-qwen3`）、DSP/RMS 后处理管线与规则多角色切分。
+- `rust/third_party/qwen3-tts/`：vendored `qwen3-tts 0.3.0`（含 `gemm 0.19.0` 零 `im2col` CPU 卷积优化与 `non_streaming_mode=True`）。
+- `third_party/just_audio_media_kit/`：Windows `media_kit` 本地适配补丁（忽略 `completed=false` 避免清空播放进度）。
 
 ## 3. 已知坑位与排障提示
 
-- **Kokoro 合成底噪与版本选择**：项目统一采用 `kokoro-multi-lang-v1_1-fp32` 全精度权重，若部分说话人出现轻微底噪，保持开启 DSP 降噪（80Hz 高通 + 噪声门 + 15ms 淡入淡出）。在 macOS Apple Silicon 上 4 线程 `FP32` 实测 `RTF = 0.239`。
-- **中文 FST 正则化已恢复**：`rust/src/tts/kokoro.rs` 已改为直调 `sherpa-rs-sys` C API（`SafeKokoroTts`）并自行托管所有 `CString` 生命周期，彻底规避 `sherpa-rs 0.6.8` 的 `rule_fsts` 悬垂指针崩溃，安全启用 `date-zh.fst`、`number-zh.fst`、`phone-zh.fst`。
-- **iOS 构建报错 `objective_c` `build.dart` 找不到 `iphonesimulator` SDK**：若全局 `xcode-select -p` 指向 `/Library/Developer/CommandLineTools`，Flutter `build_hooks` 不会透传 `DEVELOPER_DIR`；执行 `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` 即可恢复。
-- **iOS 锁屏播放被杀**：务必确认 `Info.plist` 已配置 `UIBackgroundModes: audio`（已完成），且 Rust 与 Dart 两侧单句长度严格 `<= 80` 字（已强制实施）。
-- **macOS 沙盒加载 Rust 动态库失败**：勿依赖相对路径 `rust/target/release/`；须通过 Xcode `Embed Rust Libraries`（`scripts/build_macos_rust.sh`）将 3 个 `.dylib` 打包进 `Contents/Frameworks/` 并重写 `@rpath`、完成签名。
-- **Windows 数据库初始化**：`lib/main.dart` 已针对桌面端调用 `sqfliteFfiInit()`，请勿删除，否则 Windows/macOS 无法打开 SQLite。
-- **老旧网文 TXT 乱码**：`BookParser._decodeTextBytes` 已按 UTF-8 BOM → UTF-16LE/BE → 严格 UTF-8 → `fast_gbk` 顺序回退，若遇到极少数 Big5 繁体小说，可在二期扩展 Big5 映射表。
-- **Qwen3-TTS 0.6B CustomVoice（桌面端）**：已通过 `desktop-qwen3` 接入纯 Rust Candle（Apple Silicon 自动启用 Metal GPU），国内镜像从 **ModelScope**（`modelscope.cn`）、官方源从 HuggingFace 下载 Safetensors 权重（约 2.49GB，支持断点续传、自动重试与跳过已下载文件）。macOS 构建时需启用 `--features "sherpa-kokoro,desktop-qwen3"`。
+- **`.gitignore` 目录锚定**：根目录 `models/` 规则已改为 `/models/`，避免误忽略 `rust/third_party/qwen3-tts/src/models/` 与 `lib/core/models/book_models.dart`。
+- **Windows 0 字节残缺 DLL 陷阱**：早期异常链接可能产出 0 字节 `novel_reader_core.dll`，导致试听提示「静默预览模式」。现已由 `windows/CMakeLists.txt` 强制校验 `>= 1,000,000` 字节；若触发报错，删除残缺 DLL 后重新 `cargo build --release` 即可。
+- **Windows 提前跳句与换角色竞态**：
+  - `just_audio_media_kit` 忽略 `completed=false` 事件，防止打开新文件时清零 `_position`。
+  - `tts_controller.dart` 中 `reloadRoles` / `togglePlayPause` 必须**先递增 `_sessionNonce` 再取消在途合成/completer**，否则换角色瞬间会引发双协程跳句。
+  - Windows `positionStream` 过滤 `play()` 之前的残留历史值，并要求 `pos>=96%` 且 `elapsed>=90%`（Qwen3 排空缓冲 `380ms` / Kokoro `220ms`）。
+- **Qwen3-TTS 0.6B 音色稳定性限制**：
+  - `Uncle_Fu` 在 0.6B + `Q4K` 下波动与气声较大，已标记 `recommended: false`；默认首选 **`Serena`**（`Vivian` 同为推荐）。
+  - `Serena` 在极短孤立情绪句（如 `"汴京城内很热闹。"`）上仍可能触发副语言轻笑；当前通过短句合并（`<20→48` 字）与禁用 Qwen3 首句快切显著降低概率。
+  - 独立修改 `rust/third_party/qwen3-tts` 时使用主 crate 的 `Cargo.lock` 并带 `--offline` 构建（避免意外拉取/版本漂移）。
+- **试听音频与 `AssetManifest`**：6 份旧版损坏的 Qwen3 `.m4a` 试听已替换为干净 `.wav`（`assets/voice_previews/`）；`role_voice_sheet.dart` 会先查 `AssetManifest`（`.m4a` → `.wav`），避免 `setAsset` 抛错拦截实时合成。
+- **Kokoro 中文 FST 与音色上限**：已通过 `SafeKokoroTts` 托管 `CString` 生命周期安全启用 `date/number/phone-zh.fst`；注意 `kokoro-multi-lang-v1_1` 官方权重仅含 3 个原生英文女声（**无原生英文男声**），英文男声由 5 个双语表现最佳的中文男声标记推荐。
+- **iOS 构建报错 `objective_c` 找不到 `iphonesimulator` SDK**：执行 `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`。
+- **iOS 锁屏保活与桌面 SQLite**：保持 `Info.plist` 中 `UIBackgroundModes: audio` 与单句 `<= 80` 字约束；勿删除 `lib/main.dart` 中的 `sqfliteFfiInit()`。
 
 ## 4. 二期（v1.1+）演进待办
 
-1. **Kokoro 后续体验升级**：补全 103 说话人音色池（含更多英文男/女声）、RMS/LUFS 响度均衡与无缝播放队列；并在 iPhone 真机实测 `CoreML` EP 与内存压力释放。
-2. **模型国内镜像与工程收尾**：为 Kokoro 补充真实国内加速镜像地址；统一 Dart/Rust 角色切分规则（原生库就绪时委托 Rust）；为 `book_roles` 补齐 `is_deleted` 列；完善跨章上一句/下一句跳转与角色别名合并 UI。
-3. **多端增量同步**：所有核心 SQLite 表已预留 `id (UUID v4)`、`updated_at` 与 `is_deleted` 软删除字段，可接入 WebDAV / iCloud / 局域网同步器。
-4. **本地小 LLM 离线角色预分析**：在 Rust 侧集成 `llama.cpp` 运行 `Qwen3-0.6B` / `Qwen3-1.7B`（Q4_K_M GGUF），关闭思考模式（`enable_thinking=False`）对当前章及下一章做后台角色归属标注，写入已预留的 `chapter_role_segments` 表。
-5. **桌面端音色克隆与高级排版**：按需开放 `Qwen3-TTS-12Hz-0.6B-Base` 参考音频克隆，以及 EPUB 复杂表格/脚注增强渲染、后台预分页。
+1. **评估替代 Qwen3-TTS 0.6B CustomVoice 的下一代桌面引擎**：
+   - **`ZipVoice`**：非自回归方案（`sherpa-onnx` 生态），预期无自回归笑声/叹息/漏 EOS 问题（需参考音频）。
+   - **`Qwen3-TTS-12Hz-0.6B-Base`**：vendored crate 已支持参考音频零样本克隆，可固定单一参考音色锁定全书旁白。
+   - **`Qwen3-TTS-1.7B-CustomVoice`**：具备官方 `instruct` 风格指令控制（面向 CUDA/Metal 桌面端）。
+2. **移动端真机验收与镜像补全**：iPhone 真机补充 `sherpa-onnx` XCFramework 并实测锁屏 60 分钟与 CoreML/内存峰值；为 Kokoro 补充真实国内加速镜像地址。
+3. **工程收尾与多端体验增强**：为 `book_roles` 补齐 `is_deleted` 列；统一 Dart/Rust 角色切分规则；完善跨章上一句/下一句跳转与角色别名合并 UI；Linux 桌面端适配。
+4. **多端增量同步**：基于现有 UUID + `updated_at` + `is_deleted` 字段接入 WebDAV / iCloud / 局域网同步器。
+5. **本地小 LLM 离线角色预分析**：在 Rust 侧集成 `llama.cpp` 运行 `Qwen3-0.6B` / `1.7B`（Q4_K_M GGUF），关闭思考模式后台预标注整章并写入 `chapter_role_segments` 表。
+6. **高级排版**：EPUB 复杂表格/脚注增强渲染、Big5 编码扩展与后台预分页。
