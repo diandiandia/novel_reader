@@ -135,8 +135,9 @@ class MediaKitPlayer extends AudioPlayerPlatform {
         _dataController.add(PlayerDataMessage(volume: volume / 100.0));
       }),
       _player.stream.completed.listen((completed) {
+        if (!completed) return;
         _bufferedPosition = _position = Duration.zero;
-        if (completed &&
+        if (
             // is at the end of the [Playlist]
             _currentIndex == _player.state.playlist.medias.length - 1 &&
             // is not looping (technically this shouldn't be fired if the player is looping)

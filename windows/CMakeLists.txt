@@ -90,8 +90,16 @@ endif()
 # Copy the Rust core library and its runtime dependencies next to the
 # executable so that the bridge can resolve them at runtime.
 set(RUST_RELEASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../rust/target/release")
+set(RUST_CORE_DLL "${RUST_RELEASE_DIR}/novel_reader_core.dll")
+if(NOT EXISTS "${RUST_CORE_DLL}")
+  message(FATAL_ERROR "Missing ${RUST_CORE_DLL}. Build Rust release lib first.")
+endif()
+file(SIZE "${RUST_CORE_DLL}" RUST_CORE_DLL_SIZE)
+if(RUST_CORE_DLL_SIZE LESS 1000000)
+  message(FATAL_ERROR "${RUST_CORE_DLL} looks invalid/truncated (${RUST_CORE_DLL_SIZE} bytes). Delete it and rebuild Rust release lib.")
+endif()
 install(FILES
-  "${RUST_RELEASE_DIR}/novel_reader_core.dll"
+  "${RUST_CORE_DLL}"
   "${RUST_RELEASE_DIR}/cargs.dll"
   "${RUST_RELEASE_DIR}/onnxruntime.dll"
   "${RUST_RELEASE_DIR}/onnxruntime_providers_shared.dll"

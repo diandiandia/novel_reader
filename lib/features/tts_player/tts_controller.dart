@@ -1170,7 +1170,7 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
         final tmpDir = await getTemporaryDirectory();
         wavPath = p.join(tmpDir.path, 'tts_seg_${nonce}_$playingIdx.wav');
-        await File(wavPath).writeAsBytes(wavBytes, flush: false);
+        await File(wavPath).writeAsBytes(wavBytes, flush: Platform.isWindows);
         _tempWavPaths.add(wavPath);
         if (nonce != _sessionNonce || !state.isPlaying) return;
         final duration = await _player.setFilePath(
@@ -1187,24 +1187,36 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
 
         final effectiveSpeed =
             state.engine == TtsEngineType.qwen3CustomVoice ? state.speed : 1.0;
-        final mediaDurMs = duration != null && duration.inMilliseconds > 0
-            ? duration.inMilliseconds
-            : TtsAudioLruCache.estimateWavDurationMs(wavBytes);
-        final minWallMs =
-            ((mediaDurMs / effectiveSpeed.clamp(0.5, 3.0)) * 0.55)
-                .round()
-                .clamp(0, 60000);
-        final minPosMs = (mediaDurMs * 0.55).round();
+        final wavDurMs = TtsAudioLruCache.estimateWavDurationMs(wavBytes);
+        final mediaDurMs =
+            (duration != null && duration.inMilliseconds > wavDurMs)
+                ? duration.inMilliseconds
+                : wavDurMs;
+        final expectedWallMs =
+            (mediaDurMs / effectiveSpeed.clamp(0.5, 3.0)).round().clamp(0, 60000);
+        // 严格防提前跳句：仅允许播放进度 >= 90% 或墙钟 >= 94% 预计时长时采信 completed，
+        // 避免 Windows libmpv 提前触发 EOF 或过期事件导致一句话没读完就被 stop() 截断。
+        final minWallMs = (expectedWallMs * 0.94).round();
+        final minPosMs = (mediaDurMs * 0.90).round();
         final playStartedAt = DateTime.now();
         Duration lastPos = Duration.zero;
+        Timer? drainTimer;
+        Timer? safetyTimer;
         final posSub = _player.positionStream.listen((p) {
           if (p > lastPos) lastPos = p;
         });
 
-        // 严格监听 ProcessingState.completed 推进下一句，并拦截 media_kit 偶发的过期/提前 completed 事件
         final completer = Completer<void>();
         _completionCompleter = completer;
         bool seenActive = false;
+        void finishSegment() {
+          drainTimer?.cancel();
+          safetyTimer?.cancel();
+          if (!completer.isCompleted) {
+            completer.complete();
+          }
+        }
+
         _completionSub = _player.playerStateStream.listen((ps) {
           if (ps.processingState == ProcessingState.ready ||
               ps.processingState == ProcessingState.buffering ||
@@ -1217,8 +1229,23 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
             final playedEnough = mediaDurMs <= 400 ||
                 lastPos.inMilliseconds >= minPosMs ||
                 elapsedMs >= minWallMs;
-            if (playedEnough && !completer.isCompleted) {
-              completer.complete();
+            if (playedEnough) {
+              if (Platform.isWindows) {
+                // 等待 WASAPI 尾部音频缓冲排空，再允许切到下一句 stop() 销毁 mpv 实例
+                drainTimer ??= Timer(
+                  const Duration(milliseconds: 180),
+                  finishSegment,
+                );
+              } else {
+                finishSegment();
+              }
+            } else {
+              // 若 libmpv 提前报了 completed，安排在剩余预期播放时长结束后安全推进，防止卡死
+              final remainMs = (expectedWallMs - elapsedMs).clamp(80, 30000);
+              safetyTimer ??= Timer(
+                Duration(milliseconds: remainMs + 220),
+                finishSegment,
+              );
             }
           }
         });
@@ -1238,6 +1265,8 @@ class TtsController extends StateNotifier<TtsPlaybackState> {
         try {
           await completer.future;
         } finally {
+          drainTimer?.cancel();
+          safetyTimer?.cancel();
           await posSub.cancel();
         }
         await _cancelPendingCompletion();

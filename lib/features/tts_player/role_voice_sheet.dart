@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -106,28 +108,133 @@ Future<void> showRoleVoiceSheet({
   bool englishOnly = false;
   final previewPlayer = AudioPlayer();
   File? lastPreviewFile;
+  Set<String>? bundledPreviewAssets;
   final supportsDesktopEngines =
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+
+  Future<bool> hasBundledPreview(String assetPath) async {
+    if (bundledPreviewAssets == null) {
+      try {
+        final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+        bundledPreviewAssets = manifest.listAssets().toSet();
+      } catch (_) {
+        bundledPreviewAssets = const <String>{};
+      }
+    }
+    return bundledPreviewAssets!.contains(assetPath);
+  }
+
+  Future<String?> playPreviewAndWait(int? expectedDurMs) async {
+    final completer = Completer<String?>();
+    bool seenActive = false;
+    Duration lastPos = Duration.zero;
+    final durMs = expectedDurMs != null && expectedDurMs > 0
+        ? expectedDurMs
+        : (previewPlayer.duration?.inMilliseconds ?? 0);
+    final minWallMs =
+        durMs > 400 ? (durMs * 0.90).round().clamp(0, 60000) : 0;
+    final minPosMs = durMs > 400 ? (durMs * 0.88).round() : 0;
+    final playStartedAt = DateTime.now();
+    Timer? drainTimer;
+    Timer? safetyTimer;
+
+    void finish(String? err) {
+      drainTimer?.cancel();
+      safetyTimer?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(err);
+      }
+    }
+
+    final posSub = previewPlayer.positionStream.listen((pos) {
+      if (pos > lastPos) lastPos = pos;
+    });
+    final errSub = previewPlayer.playbackEventStream.listen(
+      (_) {},
+      onError: (Object err) {
+        finish(s.t(
+          '试听播放失败：$err',
+          'Preview playback failed: $err',
+        ));
+      },
+    );
+    final stateSub = previewPlayer.playerStateStream.listen((ps) {
+      if (ps.processingState == ProcessingState.ready ||
+          ps.processingState == ProcessingState.buffering ||
+          ps.processingState == ProcessingState.loading) {
+        seenActive = true;
+      } else if (ps.processingState == ProcessingState.completed &&
+          (seenActive || lastPos > Duration.zero)) {
+        final elapsedMs =
+            DateTime.now().difference(playStartedAt).inMilliseconds;
+        final playedEnough = durMs <= 400 ||
+            lastPos.inMilliseconds >= minPosMs ||
+            elapsedMs >= minWallMs;
+        if (playedEnough) {
+          if (Platform.isWindows) {
+            drainTimer ??= Timer(
+              const Duration(milliseconds: 180),
+              () => finish(null),
+            );
+          } else {
+            finish(null);
+          }
+        }
+      } else if (ps.processingState == ProcessingState.idle && seenActive) {
+        finish(null);
+      }
+    });
+
+    final timeoutMs = (durMs > 0 ? durMs + 3000 : 12000).clamp(3000, 30000);
+    safetyTimer = Timer(Duration(milliseconds: timeoutMs), () => finish(null));
+
+    unawaited(
+      Future<void>(() async {
+        try {
+          await previewPlayer.play();
+        } catch (e) {
+          finish(s.t('试听播放失败：$e', 'Preview playback failed: $e'));
+        }
+      }),
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      drainTimer?.cancel();
+      safetyTimer.cancel();
+      await posSub.cancel();
+      await errSub.cancel();
+      await stateSub.cancel();
+    }
+  }
 
   Future<String?> playPreviewAssetOrSynth(
     String roleName,
     KokoroVoiceOption voice,
   ) async {
-    final assetPath =
-        'assets/voice_previews/${currentEngine.engineKey}_${voice.voiceId}.m4a';
-    try {
-      await previewPlayer.stop();
-      await previewPlayer.setAsset(assetPath, initialPosition: Duration.zero);
-      final done = previewPlayer.playerStateStream.firstWhere(
-        (ps) =>
-            ps.processingState == ProcessingState.completed ||
-            ps.processingState == ProcessingState.idle,
-      );
-      previewPlayer.play();
-      await done;
-      return null;
-    } catch (_) {
-      // 找不到预置试听资源时回退到本地 Rust 实时合成
+    final baseAsset =
+        'assets/voice_previews/${currentEngine.engineKey}_${voice.voiceId}';
+    // 先查 AssetManifest（优先 .m4a，其次 .wav），避免对无预置资源的音色盲目调用 setAsset
+    // 导致 Windows media_kit 触发异步 error -> idle 从而吞掉随后的实时合成试听
+    String? matchedAsset;
+    for (final candidate in ['$baseAsset.m4a', '$baseAsset.wav']) {
+      if (await hasBundledPreview(candidate)) {
+        matchedAsset = candidate;
+        break;
+      }
+    }
+    if (matchedAsset != null) {
+      try {
+        await previewPlayer.stop();
+        final dur = await previewPlayer.setAsset(
+          matchedAsset,
+          initialPosition: Duration.zero,
+        );
+        return await playPreviewAndWait(dur?.inMilliseconds);
+      } catch (_) {
+        // 预置资源加载异常时回退本地 Rust 实时合成
+      }
     }
 
     if (RustTtsBridge.isPreviewMode) {
@@ -182,18 +289,20 @@ Future<void> showRoleVoiceSheet({
     }
 
     await previewPlayer.stop();
+    final wavDurMs = TtsAudioLruCache.estimateWavDurationMs(wavBytes);
     final preferMem =
         Platform.isIOS || Platform.isAndroid || (Platform.isMacOS && kDebugMode);
     bool loadedInMemory = false;
+    Duration? loadedDur;
     if (preferMem) {
       try {
-        await previewPlayer.setAudioSource(
+        loadedDur = await previewPlayer.setAudioSource(
           MemoryWavAudioSource(wavBytes, tag: 'preview_${voice.voiceId}'),
           initialPosition: Duration.zero,
         );
         loadedInMemory = true;
       } catch (_) {
-        // 回退无 fsync 临时文件播放
+        // 回退临时文件播放
       }
     }
     if (!loadedInMemory) {
@@ -202,22 +311,22 @@ Future<void> showRoleVoiceSheet({
         p.join(tmpDir.path,
             'tts_voice_preview_${DateTime.now().microsecondsSinceEpoch}.wav'),
       );
-      await previewFile.writeAsBytes(wavBytes, flush: false);
+      await previewFile.writeAsBytes(wavBytes, flush: Platform.isWindows);
       if (lastPreviewFile != null && await lastPreviewFile!.exists()) {
-        await lastPreviewFile!.delete();
+        try {
+          await lastPreviewFile!.delete();
+        } catch (_) {}
       }
       lastPreviewFile = previewFile;
-      await previewPlayer.setFilePath(previewFile.path,
-          initialPosition: Duration.zero);
+      loadedDur = await previewPlayer.setFilePath(
+        previewFile.path,
+        initialPosition: Duration.zero,
+      );
     }
-    final done = previewPlayer.playerStateStream.firstWhere(
-      (ps) =>
-          ps.processingState == ProcessingState.completed ||
-          ps.processingState == ProcessingState.idle,
-    );
-    previewPlayer.play();
-    await done;
-    return null;
+    final expectedDurMs = (loadedDur != null && loadedDur.inMilliseconds > wavDurMs)
+        ? loadedDur.inMilliseconds
+        : wavDurMs;
+    return await playPreviewAndWait(expectedDurMs);
   }
 
   Future<void> previewVoice(
