@@ -22,4 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --manifest-path rust/Cargo.toml
+      # All 17 Rust unit tests are feature-independent; skip sherpa-rs-sys
+      # bindgen (requires libclang) and Linux binary download/rpath setup in CI.
+      - run: cargo test --manifest-path rust/Cargo.toml --no-default-features
